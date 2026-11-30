@@ -125,7 +125,7 @@ struct TabmapApp: App {
                 .shortcut(.pinSidebar)
                 Button(store.tabBarShown ? "Hide Tab Bar" : "Show Tab Bar") { store.tabBarShown.toggle() }
                     .shortcut(.toggleTabBar)
-                Button("Closed Rows") { ClosedRowsWindow.shared.toggle() }
+                Button("Show History") { MapHistory.shared.show() }
                     .shortcut(.closedRows)
                 Menu("Sort Rows By") {
                     ForEach(ShortcutAction.sortOrders, id: \.0) { action, order in

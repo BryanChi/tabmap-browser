@@ -106,4 +106,57 @@ final class ClosedHistoryTests: XCTestCase {
         let settings = try JSONDecoder().decode(MapSettings.self, from: json)
         XCTAssertEqual(settings.historyAfter, 3 * day)
     }
+
+    // MARK: Days
+
+    private var utc: Calendar {
+        var c = Calendar(identifier: .gregorian)
+        c.timeZone = TimeZone(identifier: "UTC")!
+        return c
+    }
+
+    func testHistoryIsGroupedByTheDayRowsLeftTheMap() {
+        var (map, a, b, _) = makeMap()
+        map.moveToHistory(trail: a, now: at(2 * day))
+        let one = map.openRoot(url: u("d"), now: at(2 * day))
+        map.close(one, now: at(2 * day + 60))
+        let d = map.trails.first { $0.tabs.contains { $0.id == one } }!.id
+        let days = map.historyDays(calendar: utc)
+        XCTAssertEqual(days.map { $0.rows.map(\.id) }, [[d, a], [b]], "newest day first, newest row first")
+        XCTAssertEqual(days.map(\.day), days.map { utc.startOfDay(for: $0.day) })
+        XCTAssertEqual(days.flatMap(\.rows).map(\.id), map.historyRows().map(\.id))
+    }
+
+    func testNoHistoryNoDays() {
+        XCTAssertTrue(TabMap().historyDays(calendar: utc).isEmpty)
+    }
+
+    func testDayLabels() {
+        let en = Locale(identifier: "en_US")
+        let today = utc.startOfDay(for: t0) // 15 January 2027, a Friday
+        func label(_ daysAgo: Int) -> String {
+            HistoryDay(day: utc.date(byAdding: .day, value: -daysAgo, to: today)!, rows: [])
+                .label(now: t0, calendar: utc, locale: en)
+        }
+        XCTAssertEqual(label(0), "Today")
+        XCTAssertEqual(label(1), "Yesterday")
+        XCTAssertEqual(label(2), "Wednesday")
+        XCTAssertEqual(label(6), "Saturday")
+        XCTAssertEqual(label(7), "Jan 8")
+        XCTAssertEqual(label(20), "Dec 26, 2026")
+    }
+
+    func testReopeningJustOneTabLeavesTheRestOfItsRowClosed() {
+        var (map, a, _, c) = makeMap()
+        map.moveToHistory(trail: a, now: at(20))
+        let tabs = map.trail(a)!.tabs.map(\.id)
+        XCTAssertTrue(map.reopen([tabs[1]], now: at(30)))
+        XCTAssertFalse(map.trail(a)!.isInHistory)
+        XCTAssertEqual(map.trail(a)!.openTabs.map(\.id), [tabs[1]])
+        XCTAssertTrue(map.tab(tabs[0])!.isClosed)
+        XCTAssertEqual(map.activeTabID, c, "nothing is opened")
+        // Opening it now does not bring the others back either.
+        map.activate(tabs[1], now: at(31))
+        XCTAssertTrue(map.tab(tabs[0])!.isClosed)
+    }
 }

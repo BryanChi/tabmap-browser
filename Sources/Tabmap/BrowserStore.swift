@@ -89,6 +89,8 @@ final class BrowserStore: ObservableObject {
     private var dwellTask: Task<Void, Never>?
     private var saveTask: Task<Void, Never>?
     private var sweepTimer: Timer?
+    /// When the map was last aged. A long gap means the Mac was asleep.
+    private var lastAged: Date?
     /// Limits session restores after a page's web process dies (SessionKeeper.swift).
     private var crashGuard = CrashRestoreGuard()
     /// "Tabmap didn't quit normally…", for a few seconds after a launch that follows a crash.
@@ -874,6 +876,9 @@ final class BrowserStore: ObservableObject {
     private func age() {
         let now = Date()
         SessionKeeper.shared.heartbeat()
+        // Time the Mac was asleep does not count either (this runs every minute while it is awake).
+        let slept = lastAged.map { map.skipDowntime(lastAlive: $0, now: now) } ?? false
+        lastAged = now
         map.pruneSplits()
         // The other half of a split is in use for as long as it is on screen.
         for id in map.onScreen where id != map.activeTabID { map.touch(id, now: now) }
@@ -890,7 +895,7 @@ final class BrowserStore: ObservableObject {
             sleepIfIdle(id)
         }
         TimeSpentTracker.shared.commit(now: now)
-        if !result.isEmpty { scheduleSave() }
+        if slept || !result.isEmpty { scheduleSave() }
     }
 
     /// "Sleep Row": unloads the row's pages, except what is on screen and anything busy.

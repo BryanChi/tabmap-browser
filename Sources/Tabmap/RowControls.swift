@@ -110,6 +110,35 @@ final class RowControls: ObservableObject {
         }
     }
 
+    /// The reopen button on a history row: its tabs come back to the map and nothing is opened.
+    func restoreRow(_ id: TrailID) {
+        guard let trail = store.map.trail(id) else { return }
+        withAnimation(.spring(response: 0.35, dampingFraction: 0.86)) {
+            store.editMap { $0.reopen(trail.tabs.map(\.id)) }
+        }
+    }
+
+    func confirmDeleteRow(_ id: TrailID) {
+        guard let trail = store.map.trail(id) else { return }
+        guard confirm("Delete “\(Self.name(of: trail))” permanently?", button: "Delete") else { return }
+        forgetRow(id)
+    }
+
+    func confirmDeleteHistory() {
+        guard confirm("Delete every row in History?", button: "Delete All") else { return }
+        for trail in store.map.historyRows() { forgetRow(trail.id) }
+    }
+
+    /// Deleting also removes each page's saved session and thumbnail, so there is no undo to offer.
+    private func confirm(_ message: String, button: String) -> Bool {
+        let alert = NSAlert()
+        alert.messageText = message
+        alert.informativeText = "The pages are forgotten for good. This cannot be undone."
+        alert.addButton(withTitle: button).hasDestructiveAction = true
+        alert.addButton(withTitle: "Cancel")
+        return alert.runModal() == .alertFirstButtonReturn
+    }
+
     /// Removes a closed row from the map for good.
     func forgetRow(_ id: TrailID) {
         guard let trail = store.map.trail(id), !trail.hasOpenTabs else { return }
@@ -402,9 +431,12 @@ struct RowButtons: View {
     var body: some View {
         MapGlassGroup(spacing: style == .cards ? 10 : 8) {
         HStack(spacing: spread ? 3 : -bubble * 0.6) {
-            if archived {
+            if trail.isInHistory {
+                icon("arrow.uturn.backward", help: "Bring this row back to the map") { controls.restoreRow(trail.id) }
+                icon("trash", help: "Delete this row permanently") { controls.confirmDeleteRow(trail.id) }
+            } else if archived {
                 icon("arrow.uturn.backward", help: "Reopen this row") { controls.reopenRow(trail.id) }
-                icon("trash", help: "Delete this row from the map (it stays in Closed Rows history)") {
+                icon("trash", help: "Delete this row from the map (it stays in History)") {
                     controls.deleteRow(trail.id)
                 }
             } else {
@@ -498,13 +530,20 @@ struct RowMenuItems: View {
     }
 
     var body: some View {
-        if archived {
+        if trail.isInHistory {
+            Button("Reopen Row") { controls.restoreRow(trail.id) }
+            if trail.pageTabs.count >= 2 {
+                Button("Put Back in Closed Section") { controls.restoreFromHistory(trail.id) }
+            }
+            Divider()
+            Button("Delete Permanently…") { controls.confirmDeleteRow(trail.id) }
+        } else if archived {
             Button("Reopen Row") { controls.reopenRow(trail.id) }
             Button("Rename Row…") { controls.startRename(trail.id) }
             Button("Mark with Emoji…") { controls.pickingMark = trail.id }
             Divider()
             Button("Delete Row (Move to History)") { controls.deleteRow(trail.id) }
-            Button("Show Closed Rows History") { ClosedRowsWindow.shared.show() }
+            Button("Show History") { MapHistory.shared.show() }
         } else {
             Button("New Tab in Row") { controls.newTab(in: trail.id) }
             Button("Sleep Row") { controls.sleepRow(trail.id) }

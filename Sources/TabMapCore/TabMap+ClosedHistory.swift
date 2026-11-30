@@ -2,7 +2,7 @@ import Foundation
 
 // The closed-rows history. The map's closed section (below the horizon) only keeps closed rows
 // worth seeing there: rows with two or more pages that were closed recently. Everything else that
-// is closed lives in the history instead, which the trash button in the map opens:
+// is closed lives in the history instead, which the map draws below its closed section, by day:
 //   closed rows with a single page, always
 //   closed rows the person deleted from the closed section
 //   closed rows left unused for `MapSettings.historyAfter`
@@ -84,5 +84,42 @@ extension TabMap {
             }
         }
         return moved
+    }
+}
+
+/// The rows of the closed-rows history that left the map on one day, latest first.
+public struct HistoryDay: Identifiable, Equatable {
+    /// The start of the day.
+    public let day: Date
+    public var rows: [Trail]
+    public var id: Date { day }
+
+    /// "Today", "Yesterday", the weekday for the rest of the past week, then the date
+    /// (with the year once it is not this one).
+    public func label(now: Date, calendar: Calendar = .current, locale: Locale = .current) -> String {
+        let today = calendar.startOfDay(for: now)
+        let age = calendar.dateComponents([.day], from: day, to: today).day ?? 0
+        if age <= 0 { return "Today" }
+        if age == 1 { return "Yesterday" }
+        let f = DateFormatter()
+        f.calendar = calendar
+        f.timeZone = calendar.timeZone
+        f.locale = locale
+        let sameYear = calendar.component(.year, from: day) == calendar.component(.year, from: now)
+        f.setLocalizedDateFormatFromTemplate(age < 7 ? "EEEE" : (sameYear ? "MMMd" : "yMMMd"))
+        return f.string(from: day)
+    }
+}
+
+extension TabMap {
+    /// The closed-rows history grouped by the day each row left the map, newest first.
+    public func historyDays(calendar: Calendar = .current) -> [HistoryDay] {
+        var days: [HistoryDay] = []
+        for row in historyRows() {
+            let day = calendar.startOfDay(for: row.leftMapAt)
+            if days.last?.day == day { days[days.count - 1].rows.append(row) }
+            else { days.append(HistoryDay(day: day, rows: [row])) }
+        }
+        return days
     }
 }

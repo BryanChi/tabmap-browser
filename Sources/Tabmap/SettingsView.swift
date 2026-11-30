@@ -64,7 +64,7 @@ struct SettingsView: View {
                 Picker("Forget a closed tab after", selection: binding(\.purgeAfter)) {
                     ForEach(Self.purgeChoices) { Text($0.label).tag($0.value) }
                 }
-                Text("Times count from when you last used the tab. Pinned tabs and the tab in front are never closed. Closed rows stay in the map below the horizon until they move to Closed Rows history (the trash button in the map), where they stay until they are forgotten. Closed rows with a single page go straight to the history.")
+                Text("Times count from when you last used the tab. Pinned tabs and the tab in front are never closed. Closed rows stay in the map below the horizon until they move to History, at the bottom of the map (⌘Y), where they stay until they are forgotten. Closed rows with a single page go straight to the history.")
                     .font(.system(size: 11))
                     .foregroundColor(.secondary)
                     .fixedSize(horizontal: false, vertical: true)

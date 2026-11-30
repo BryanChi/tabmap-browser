@@ -168,6 +168,7 @@ Turn on **Settings > Let Claude control Tabmap**, then run the command shown the
 | `⌥⌘↑` `⌥⌘↓` | Trail above or below (lands on the tab you last used there) |
 | `⌘W` | Close the tab now (it stays restorable) |
 | `⇧⌘T` | Reopen the last closed tab |
+| `⌘Y` | Show History, the closed rows at the bottom of the map |
 | `⇧⌘P` | Pin or unpin the tab |
 | `⇧⌘S` | Pin the map sidebar open, or unpin it |
 | `⌥⌘L` | Show or hide the downloads list |

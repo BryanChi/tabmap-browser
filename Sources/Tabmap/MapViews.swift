@@ -32,6 +32,7 @@ struct TabMapView: View {
         let now = Date()
         // A live row draws only its open tabs, so one whose only search matches are closed draws nothing.
         let sections = Self.sections(layout.open.filter(\.hasOpenTabs), map: store.map, now: now)
+        let history = query.isEmpty ? store.map.historyDays() : []
 
         VStack(alignment: .leading, spacing: style == .cards ? 28 : 16) {
             // ⌥-scroll up (MapPull.swift): a row-to-be fills in above the others.
@@ -55,8 +56,8 @@ struct TabMapView: View {
                 .transition(Self.rowArrival)
             }
 
-            if !layout.archived.isEmpty {
-                horizon
+            if !layout.archived.isEmpty || !history.isEmpty {
+                horizon(showsHistory: !history.isEmpty)
                 ForEach(layout.archived) { trail in
                     labelled(trail, archived: true) {
                         TrailRow(trail: trail, style: style, archived: true, selection: selection)
@@ -64,7 +65,17 @@ struct TabMapView: View {
                 }
             }
 
-            if layout.isEmpty {
+            if !history.isEmpty {
+                bandLabel("History")
+                    .id(MapHistory.anchor(style))
+                MapHistorySection(days: history, style: style, now: now) { trail in
+                    AnyView(labelled(trail, archived: true) {
+                        TrailRow(trail: trail, style: style, archived: true, selection: selection)
+                    })
+                }
+            }
+
+            if layout.isEmpty && history.isEmpty {
                 Text(query.isEmpty ? "Nothing here yet. Press ⌘T to start a trail." : "No tabs match “\(query)”.")
                     .font(.system(size: 12))
                     .foregroundColor(.secondary)
@@ -132,7 +143,7 @@ struct TabMapView: View {
         .reportsBandLabel(text, style: style)
     }
 
-    private var horizon: some View {
+    private func horizon(showsHistory: Bool) -> some View {
         HStack(spacing: 10) {
             Rectangle().fill(Color.primary.opacity(0.12)).frame(height: 1)
             Text("CLOSED")
@@ -141,9 +152,10 @@ struct TabMapView: View {
                 .foregroundColor(.secondary.opacity(0.8))
                 .fixedSize()
             Rectangle().fill(Color.primary.opacity(0.12)).frame(height: 1)
+            if showsHistory { MapHistoryButton(style: style) }
         }
         .padding(.top, style == .cards ? 10 : 4)
-        .help("Tabs below this line were closed. Click one to bring it back. Closed rows with a single page, and ones you delete or leave unused, are in Closed Rows (the trash button).")
+        .help("Tabs below this line were closed. Click one to bring it back. Closed rows with a single page, and ones you delete or leave unused, are in History further down.")
     }
 
     private static func sections(_ trails: [Trail], map: TabMap, now: Date) -> [MapSection] {
@@ -248,10 +260,14 @@ struct TrailRow: View {
                             // Tabs run left to right in the order they opened, so a new one (⌘-click)
                             // slides in from the right.
                             ForEach(Array(shown.enumerated()), id: \.element.id) { i, tab in
-                                placed(tab, acceptsDrops: true,
-                                       placeholder: draggedAt.map { $0 < i ? .leading : .trailing },
-                                       ghost: preview.ghost == tab.id)
-                                    .transition(Self.tabArrival)
+                                if inHistory {
+                                    historyCell(tab)
+                                } else {
+                                    placed(tab, acceptsDrops: true,
+                                           placeholder: draggedAt.map { $0 < i ? .leading : .trailing },
+                                           ghost: preview.ghost == tab.id)
+                                        .transition(Self.tabArrival)
+                                }
                             }
                         }
                         .animation(.spring(response: 0.35, dampingFraction: 0.86), value: shown.map(\.id))
@@ -280,7 +296,8 @@ struct TrailRow: View {
             }
             .background(laneBackground)
             .animation(.easeOut(duration: 0.15), value: rowHovered)
-            .trailDrop(trail: trail, cornerRadius: laneCorner)
+            .modifier(LaneDrop(trail: trail, cornerRadius: laneCorner, enabled: !inHistory))
+            .opacity(inHistory ? 0.8 : 1)
             .modifier(PullRowReport(trail: trail.id, style: style, enabled: !archived))
             .onHover { rowHovered = $0 }
             .onChange(of: pull.progress) { _ in
@@ -322,6 +339,25 @@ struct TrailRow: View {
             .contentShape(Rectangle())
             .onTapGesture { store.choose(tab.id) }
             .contextMenu { menu(tab) }
+            .help(tooltip(tab))
+    }
+
+    /// The row is drawn in the map's history, below the closed section.
+    private var inHistory: Bool { archived && trail.isInHistory }
+
+    /// A page in a history lane: not draggable, selectable or a drop target, just a way back.
+    private func historyCell(_ tab: MapTab) -> some View {
+        cell(tab)
+            .id(tab.id)
+            .contentShape(Rectangle())
+            .onTapGesture { store.choose(tab.id) }
+            .contextMenu {
+                Button("Reopen Row and Open This Page") { store.choose(tab.id) }
+                Button("Reopen Just This Tab") { store.editMap { $0.reopen([tab.id]) } }
+                Divider()
+                Button("Forget This Tab") { store.forgetTab(tab.id) }
+                Button("Delete Row Permanently…") { RowControls.shared.confirmDeleteRow(trail.id) }
+            }
             .help(tooltip(tab))
     }
 
@@ -398,7 +434,7 @@ struct TrailRow: View {
                     isActive: isActive,
                     isSelected: isSelected,
                     isLoaded: store.isLoaded(tab.id),
-                    image: store.snapshot(for: tab.id),
+                    image: inHistory ? nil : store.snapshot(for: tab.id),
                     version: store.snapshotVersions[tab.id] ?? 0)
         }
     }
@@ -684,11 +720,15 @@ struct TabCard: View {
 
 // MARK: Sidebar
 
-/// The trash button in the map's header: opens the closed-rows history (ClosedRowsWindow.swift).
-struct ClosedRowsButton: View {
-    var body: some View {
-        Button { ClosedRowsWindow.shared.show() } label: { Image(systemName: "trash") }
-            .help("Closed Rows: closed rows the map no longer shows")
+/// Lets tabs be dropped on a row, when it takes them.
+private struct LaneDrop: ViewModifier {
+    let trail: Trail
+    let cornerRadius: CGFloat
+    let enabled: Bool
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if enabled { content.trailDrop(trail: trail, cornerRadius: cornerRadius) } else { content }
     }
 }
 
@@ -707,7 +747,6 @@ struct MapSidebar: View {
                     Image(systemName: store.sidebarShown ? "pin.slash" : "pin")
                 }
                 .help(store.sidebarShown ? "Unpin the map sidebar (⇧⌘S)" : "Pin the map sidebar open (⇧⌘S)")
-                ClosedRowsButton()
                 Button { store.newTrail() } label: { Image(systemName: "plus") }
                     .help("New trail (⌘T)")
             }
@@ -730,6 +769,7 @@ struct MapSidebar: View {
                 }
                 .overlay(alignment: .top) { NewTrailDropStrip(style: .chips) }
                 .modifier(PullLaneReveal(style: .chips, proxy: proxy))
+                .modifier(MapHistoryScroll(style: .chips, proxy: proxy))
                 .stickyBandPill(style: .chips, topInset: 0)
             }
         }
@@ -773,6 +813,7 @@ struct MapOverview: View {
             .overlay { MapSelectionLayer() }
             .overlay(alignment: .top) { NewTrailDropStrip(style: .cards).padding(.top, headerHeight) }
             .modifier(PullLaneReveal(style: .cards, proxy: proxy))
+            .modifier(MapHistoryScroll(style: .cards, proxy: proxy))
             .stickyBandPill(style: .cards, topInset: headerHeight)
             .onChange(of: store.overviewSelection) { id in
                 guard let id else { return }
@@ -807,8 +848,6 @@ struct MapOverview: View {
                     .foregroundColor(.secondary)
                     .lineLimit(1)
                     .fixedSize()
-                ClosedRowsButton()
-                    .buttonStyle(.borderless)
             }
             .padding(.horizontal, 18)
             .frame(height: 44)

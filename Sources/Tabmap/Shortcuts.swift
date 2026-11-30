@@ -190,7 +190,7 @@ enum ShortcutAction: String, CaseIterable, Identifiable {
         case .toggleTabBar: return "Show tab bar"
         case .adBlockSite: return "Block ads on this site"
         case .historyMenu: return "History of this tab"
-        case .closedRows: return "Closed rows"
+        case .closedRows: return "Show history"
         case .sleepBackgroundTabs: return "Sleep background tabs"
         case .aiAddPage: return "AI panel: add this page"
         case .aiAddLane: return "AI panel: add this row"
@@ -262,6 +262,7 @@ enum ShortcutAction: String, CaseIterable, Identifiable {
         case .showMap: return KeyCombo("e", .command)
         case .downloads: return KeyCombo("l", [.command, .option])
         case .pinSidebar: return KeyCombo("s", [.command, .shift])
+        case .closedRows: return KeyCombo("y", .command)
         case .reload: return KeyCombo("r", .command)
         case .reader: return KeyCombo("r", [.command, .shift])
         case .pictureInPicture: return KeyCombo("p", [.command, .option])
