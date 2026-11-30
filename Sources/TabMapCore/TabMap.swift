@@ -65,6 +65,10 @@ public struct TabMap: Codable, Equatable {
     }
 
     /// Makes a tab the current one. Reopens it if it was closed.
+    /// A closed tab in a row with nothing open (a row in the map's closed section or the closed-rows
+    /// history, from this session or an earlier one) brings its whole row back: every closed tab
+    /// returns in place, unloaded, and the row keeps its id, name and mark. A tab closed on its own
+    /// in a live row comes back alone.
     /// Does not count as an access by itself, so stepping through tabs does not reshuffle the map;
     /// call `touch` once the tab is really in use.
     @discardableResult
@@ -73,6 +77,9 @@ public struct TabMap: Codable, Equatable {
         let previous = activeTabID
         var reopened = false
         if trails[loc.trail].tabs[loc.tab].isClosed {
+            if !trails[loc.trail].hasOpenTabs {
+                reopenWholeRow(at: loc.trail, now: now)
+            }
             trails[loc.trail].tabs[loc.tab].closedAt = nil
             trails[loc.trail].tabs[loc.tab].lastAccessedAt = now
             reopened = true
@@ -174,7 +181,9 @@ public struct TabMap: Codable, Equatable {
     public struct SweepResult: Equatable {
         public var closed: [TabID] = []
         public var purged: [TabID] = []
-        public var isEmpty: Bool { closed.isEmpty && purged.isEmpty }
+        /// Closed rows that went unused long enough to move to the closed-rows history.
+        public var toHistory: [TrailID] = []
+        public var isEmpty: Bool { closed.isEmpty && purged.isEmpty && toHistory.isEmpty }
     }
 
     /// Closes tabs that have gone unused for `closeAfter` and forgets closed tabs older than `purgeAfter`.
@@ -199,6 +208,7 @@ public struct TabMap: Codable, Equatable {
             }
         }
         for id in result.purged { remove(id) }
+        result.toHistory = sendStaleRowsToHistory(now: now)
         return result
     }
 
@@ -231,13 +241,16 @@ public struct TabMap: Codable, Equatable {
     /// or keeps a whole row when its name and summary match; rows left empty are dropped.
     /// In rows that still have open tabs, the open tabs come first in their stored order and the
     /// closed ones follow, most recently closed first. Archived rows keep their stored order.
-    public func layout(matching query: String = "") -> MapLayout {
+    /// `order` overrides the person's chosen row order (`settings.rowOrder`) for this one layout.
+    public func layout(matching query: String = "", order: RowOrder? = nil) -> MapLayout {
         var open: [Trail] = []
         var archived: [Trail] = []
         let index = TextMatch.words(query).isEmpty ? [:] : tabIndex
         for trail in trails {
             // Row order is decided on the unfiltered row so a search does not reorder the map.
             let isOpen = trail.hasOpenTabs
+            // Closed rows in the history (single-tab ones included) stay out of the map.
+            if !isOpen && trail.isInHistory { continue }
             var shown = trail
             // A row whose name or summary matches is shown whole; otherwise only its matching tabs.
             if !trail.labelMatches(query) {
@@ -256,14 +269,16 @@ public struct TabMap: Codable, Equatable {
                 archived.append(shown)
             }
         }
-        let recency = Dictionary(uniqueKeysWithValues: trails.map { ($0.id, $0.recency) })
-        let order: (Trail, Trail) -> Bool = { a, b in
-            let ra = recency[a.id] ?? .distantPast
-            let rb = recency[b.id] ?? .distantPast
-            if ra != rb { return ra > rb }
+        let rowOrder = order ?? settings.rowOrder
+        let key = Dictionary(uniqueKeysWithValues: trails.map { ($0.id, ($0.sortKey(rowOrder), $0.recency)) })
+        let sorted: (Trail, Trail) -> Bool = { a, b in
+            let ka = key[a.id] ?? (-.infinity, .distantPast)
+            let kb = key[b.id] ?? (-.infinity, .distantPast)
+            if ka.0 != kb.0 { return ka.0 > kb.0 }
+            if ka.1 != kb.1 { return ka.1 > kb.1 }
             return a.id.uuidString < b.id.uuidString
         }
-        return MapLayout(open: open.sorted(by: order), archived: archived.sorted(by: order))
+        return MapLayout(open: open.sorted(by: sorted), archived: archived.sorted(by: sorted))
     }
 
     // MARK: Row names
@@ -306,6 +321,58 @@ public struct TabMap: Codable, Equatable {
     /// Recency of a row as stored (unaffected by any filter applied to a layout).
     public func recency(ofTrail id: TrailID) -> Date {
         trails.first { $0.id == id }?.recency ?? .distantPast
+    }
+
+    /// The time a row is placed by on the Y axis under the chosen row order (unaffected by any filter).
+    public func sortDate(ofTrail id: TrailID) -> Date {
+        trails.first { $0.id == id }?.sortDate(settings.rowOrder) ?? .distantPast
+    }
+
+    // MARK: Manual row order
+
+    /// Places row `id` between two neighbours of the current layout, for the Manual row order:
+    /// `above` is the row that should end up just above it (nil at the top), `below` the one just
+    /// under it (nil at the bottom). Using a row never moves it afterwards.
+    /// Does not change `settings.rowOrder`; call `seedManualRanks()` first when switching to Manual.
+    public mutating func moveRow(_ id: TrailID, above: TrailID?, below: TrailID?) {
+        guard let i = trails.firstIndex(where: { $0.id == id }) else { return }
+        func key(_ t: TrailID?) -> Double? {
+            guard let t, t != id, let row = trails.first(where: { $0.id == t }) else { return nil }
+            return row.sortKey(.manual)
+        }
+        let hi = key(above), lo = key(below)
+        let rank: Double
+        switch (hi, lo) {
+        case let (hi?, lo?): rank = (hi + lo) / 2
+        case let (hi?, nil): rank = hi - 1
+        case let (nil, lo?): rank = lo + 1
+        case (nil, nil): return
+        }
+        trails[i].manualRank = rank
+    }
+
+    /// Gives every row a manual rank matching where it sits now under `order`, so switching to the
+    /// Manual row order moves nothing. Open rows rank above closed ones, as on the map.
+    public mutating func seedManualRanks(from order: RowOrder) {
+        let current = layout(order: order)
+        let rows = current.open + current.archived
+        // Ranks count down from the newest start time so rows created later still land on top.
+        let start = trails.map { $0.startedAt.timeIntervalSince1970 }.max() ?? 0
+        let ids = rows.map(\.id)
+        for (n, id) in ids.enumerated() {
+            if let i = trails.firstIndex(where: { $0.id == id }) {
+                trails[i].manualRank = start - Double(n)
+            }
+        }
+    }
+
+    // MARK: Time spent
+
+    /// Adds time the person spent looking at a tab (visible page of the key window).
+    /// The app collects it and hands it over in chunks so the map is not re-sorted every second.
+    public mutating func addTimeSpent(_ seconds: TimeInterval, to id: TabID) {
+        guard seconds > 0, let loc = locate(id) else { return }
+        trails[loc.trail].tabs[loc.tab].timeSpent = (trails[loc.trail].tabs[loc.tab].timeSpent ?? 0) + seconds
     }
 
     // MARK: Moving around

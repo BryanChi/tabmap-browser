@@ -7,7 +7,7 @@ import TabMapCore
 /// nothing in an app's WKWebView. Each one becomes a real download, credited to the tab it came from.
 final class PageWebView: WKWebView {
     private static let marker = "/*tabmap-context-target*/"
-    private static let world = WKContentWorld.world(name: "tabmap-downloads")
+    static let world = WKContentWorld.world(name: "tabmap-downloads")
 
     /// Remembers what was under the pointer when the context menu opened. Runs in its own world,
     /// so pages can't see or overwrite it, and in the capture phase, so pages can't stop it.
@@ -61,6 +61,9 @@ final class PageWebView: WKWebView {
                 retarget(item, .media)
             }
         }
+        PrivateWindow.addLinkItem(to: menu, in: self)
+        // Items extensions add with the contextMenus / menus API.
+        ExtensionManager.shared.addMenuItems(to: menu, for: self)
     }
 
     private func retarget(_ item: NSMenuItem, _ target: Target) {

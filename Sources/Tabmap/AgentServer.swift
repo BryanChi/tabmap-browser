@@ -193,6 +193,12 @@ enum AgentMCP {
     can keep using Tabmap, and you can work in several such tabs at once by passing each one's id as `tab` \
     (calls for different background tabs run side by side). Prefer background tabs unless the user wants to watch. \
     Every action waits for the page to load and settle before it returns, so you rarely need wait_for. \
+    To save time and tokens: read pages as text, never by screenshot unless the look of the page matters; \
+    each action already tells you what changed on the page, so don't read it again after every step; \
+    do several actions in one call with run_steps or fill_form; use find_element or ask_page for a single \
+    element or fact instead of reading a long page. Before doing a task you may repeat (a submission, a \
+    sign-up form), check list_workflows: run_workflow replays a saved one in a few seconds. When you do a \
+    repeatable task for the first time, record_workflow first and save_workflow at the end. \
     Ask the user before buying or paying for anything, sending messages, emails or posts, deleting things, \
     changing account or security settings, or accepting terms. \
     You never see or type passwords: when a sign-in needs one, the user is asked to do it. \
@@ -217,7 +223,7 @@ enum AgentMCP {
             return result(id: id, [
                 "protocolVersion": version,
                 "capabilities": ["tools": ["listChanged": false]] as [String: Any],
-                "serverInfo": ["name": "tabmap", "title": "Tabmap browser", "version": "0.2.0"],
+                "serverInfo": ["name": "tabmap", "title": "Tabmap browser", "version": "0.3.0"],
                 "instructions": instructions,
             ])
         case "ping":

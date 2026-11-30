@@ -520,8 +520,8 @@ struct PasswordSettingsSection: View {
                 Button("Open Passwords App") { openPasswordsApp() }
             }
             Text(PasswordAutofill.hasPasskeyEntitlement
-                 ? "Passwords are kept in your Mac's login keychain. Passkeys use iCloud Keychain."
-                 : "Passwords are kept in your Mac's login keychain. To bring in iCloud passwords, export them from the Passwords app (File > Export) and import the file. Passkeys need Apple to approve Tabmap as a browser; until then, passkey sign-ins can be finished in Safari.")
+                 ? "Passwords are kept in your Mac's login keychain; each profile keeps its own. Passkeys use iCloud Keychain."
+                 : "Passwords are kept in your Mac's login keychain; each profile keeps its own. To bring in iCloud passwords, export them from the Passwords app (File > Export) and import the file. Passkeys need Apple to approve Tabmap as a browser; until then, passkey sign-ins can be finished in Safari.")
                 .font(.system(size: 11))
                 .foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

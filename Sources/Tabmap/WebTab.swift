@@ -15,6 +15,8 @@ final class WebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelega
     @Published var canGoForward = false
 
     private var observations: [NSKeyValueObservation] = []
+    /// Keeps the page at its site's zoom (SiteZoom.follow).
+    private var zoomToken: NSObjectProtocol?
 
     /// The version of the Safari installed on this Mac, so sites see a current browser
     /// (Gmail warns about old versions). Falls back to a recent one if Safari cannot be read.
@@ -31,7 +33,7 @@ final class WebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelega
 
     static func makeConfiguration() -> WKWebViewConfiguration {
         let config = WKWebViewConfiguration()
-        config.websiteDataStore = .default()
+        config.websiteDataStore = ProfileSwitcher.shared.websiteDataStore
         // Present as Safari so sites serve their normal pages.
         config.applicationNameForUserAgent = "Version/\(safariVersion) Safari/605.1.15"
         // window.open without a click is how pop-up ads arrive; keep those out of the map.
@@ -40,7 +42,14 @@ final class WebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelega
         EdgeProbe.shared.install(in: config)
         ContentBlocker.shared.install(in: config)
         PasswordAutofill.shared.install(in: config)
+        FormAutofill.shared.install(in: config)
+        PictureInPicture.prepare(config)
+        ExtensionManager.shared.install(in: config)
+        MediaActivity.shared.install(in: config)
+        DevTools.prepare(config)
+        DarkPages.shared.install(in: config)
         SearchSwitchComposer.install(in: config)
+        WebNotificationBridge.shared.install(in: config)
         return config
     }
 
@@ -55,6 +64,8 @@ final class WebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelega
         webView.uiDelegate = self
         webView.allowsBackForwardNavigationGestures = true
         webView.allowsMagnification = true
+        TabAudio.prepare(self)
+        zoomToken = SiteZoom.follow(webView)
 
         observations = [
             webView.observe(\.title) { [weak self] _, _ in Task { @MainActor [weak self] in self?.syncMeta() } },
@@ -78,10 +89,19 @@ final class WebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelega
     func release() -> WKWebView {
         observations.forEach { $0.invalidate() }
         observations = []
+        endSiteHooks()
         webView.navigationDelegate = nil
         webView.uiDelegate = nil
         webView.removeFromSuperview()
         return webView
+    }
+
+    /// Stops following the site's zoom and answers "no" to its open permission questions.
+    /// Called when the page is released or dropped.
+    func endSiteHooks() {
+        if let zoomToken { NotificationCenter.default.removeObserver(zoomToken) }
+        zoomToken = nil
+        PermissionCenter.shared.cancel(for: webView)
     }
 
     private func syncMeta() {
@@ -96,6 +116,53 @@ final class WebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelega
         if canGoForward != webView.canGoForward { canGoForward = webView.canGoForward }
     }
 
+    // MARK: Background open animation
+
+    /// The pointer in the web view's own (flipped, top-left) coordinates, if it is over the page.
+    private func currentPointerInPage() -> CGPoint? {
+        guard let window = webView.window else { return nil }
+        let local = webView.convert(window.mouseLocationOutsideOfEventStream, from: nil)
+        guard webView.bounds.contains(local) else { return nil }
+        return webView.isFlipped ? local : CGPoint(x: local.x, y: webView.bounds.height - local.y)
+    }
+
+    /// Finds the link or picture under `point`, snapshots it, and has the stage fling it to the right.
+    private func flyClickedElement(at point: CGPoint) {
+        let zoom = max(webView.pageZoom * webView.magnification, 0.01)
+        let js = """
+        (() => {
+          const e = document.elementFromPoint(\(point.x / zoom), \(point.y / zoom));
+          if (!e) return null;
+          const vw = innerWidth, vh = innerHeight;
+          const fits = r => r.width > 2 && r.height > 2 && r.width < vw * 0.7 && r.height < vh * 0.6;
+          for (const t of [e.closest('img, picture, video, svg'), e.closest('a'), e]) {
+            if (!t) continue;
+            const r = t.getBoundingClientRect();
+            if (fits(r)) return [r.left, r.top, r.width, r.height];
+          }
+          return null;
+        })()
+        """
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            var rect = CGRect(x: point.x - 60, y: point.y - 14, width: 120, height: 28)
+            if let r = try? await self.webView.evaluateJavaScript(js) as? [Double], r.count == 4 {
+                rect = CGRect(x: r[0] * zoom, y: r[1] * zoom, width: r[2] * zoom, height: r[3] * zoom)
+            }
+            rect = rect.intersection(CGRect(x: 0, y: 0, width: self.webView.bounds.width, height: self.webView.bounds.height))
+            guard rect.width > 2, rect.height > 2 else { return }
+            let config = WKSnapshotConfiguration()
+            config.rect = rect
+            guard let image = try? await self.webView.takeSnapshot(configuration: config),
+                  let stage = GestureNavigator.shared.stage, stage.window === self.webView.window else { return }
+            // `rect` is top-left based; convert through the web view's own coordinate space.
+            let viewRect = self.webView.isFlipped
+                ? rect
+                : CGRect(x: rect.minX, y: self.webView.bounds.height - rect.maxY, width: rect.width, height: rect.height)
+            stage.flyToBackground(image, from: stage.convert(viewRect, from: self.webView))
+        }
+    }
+
     // MARK: WKNavigationDelegate
 
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction) async -> WKNavigationActionPolicy {
@@ -104,13 +171,18 @@ final class WebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelega
         // Cmd-click: open to the right of this tab, in the background. Add Shift to switch to it.
         if navigationAction.navigationType == .linkActivated,
            navigationAction.modifierFlags.contains(.command) {
-            store?.openChild(of: id, url: url, activate: navigationAction.modifierFlags.contains(.shift), hop: true)
+            let activate = navigationAction.modifierFlags.contains(.shift)
+            let clickPoint = currentPointerInPage()
+            if store?.openChild(of: id, url: url, activate: activate, hop: true) == true, !activate, let clickPoint {
+                flyClickedElement(at: clickPoint)
+            }
             return .cancel
         }
 
         // mailto:, facetime:, app links and the like go to the system.
         let scheme = (url.scheme ?? "").lowercased()
-        let inApp: Set<String> = ["http", "https", "about", "blob", "data", "file", "javascript"]
+        let inApp: Set<String> = ["http", "https", "about", "blob", "data", "file", "javascript",
+                                   "webkit-extension", "safari-web-extension"]
         if !scheme.isEmpty, !inApp.contains(scheme) {
             NSWorkspace.shared.open(url)
             return .cancel
@@ -124,10 +196,12 @@ final class WebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelega
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         store?.tabDidNavigate(id)
         HistoryStore.shared.sync(tab: id, webView: webView)
+        SitePermissionHooks.didCommit(webView)
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         syncMeta()
+        VisitStore.shared.record(webView.url, title: webView.title)
         store?.tabDidFinishLoading(id)
     }
 
@@ -140,7 +214,8 @@ final class WebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelega
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-        webView.reload()
+        // On screen: back from its last saved session; in the background: left asleep.
+        if let store { store.pageProcessEnded(id) } else { webView.reload() }
     }
 
     private func showError(_ error: Error) {
@@ -216,5 +291,19 @@ final class WebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelega
         panel.canChooseDirectories = parameters.allowsDirectories
         panel.canChooseFiles = true
         return panel.runModal() == .OK ? panel.urls : nil
+    }
+
+    // Site permissions (SiteSettings.swift)
+
+    func webView(_ webView: WKWebView, decideMediaCapturePermissionsFor origin: WKSecurityOrigin,
+                 initiatedBy frame: WKFrameInfo, type: WKMediaCaptureType) async -> WKPermissionDecision {
+        await SitePermissionHooks.mediaCapture(webView, origin: origin, type: type)
+    }
+
+    /// Private WKUIDelegate method; without it WebKit on macOS denies every geolocation request.
+    @objc(_webView:requestGeolocationPermissionForFrame:decisionHandler:)
+    func _webView(_ webView: WKWebView, requestGeolocationPermissionFor frame: WKFrameInfo,
+                  decisionHandler: @escaping (Bool) -> Void) {
+        SitePermissionHooks.geolocation(webView, frame: frame, decisionHandler: decisionHandler)
     }
 }

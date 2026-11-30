@@ -35,16 +35,32 @@ extension TabMap {
     }
 
     /// Brings closed tabs back where they were, without making any of them current.
+    /// Each counts as used at `now`, so the next sweep does not close it straight away again.
     /// Returns true if any tab came back.
     @discardableResult
-    public mutating func reopen(_ ids: [TabID]) -> Bool {
+    public mutating func reopen(_ ids: [TabID], now: Date = Date()) -> Bool {
         var changed = false
         for id in ids {
             guard let loc = locate(id), trails[loc.trail].tabs[loc.tab].isClosed else { continue }
             trails[loc.trail].tabs[loc.tab].closedAt = nil
+            trails[loc.trail].tabs[loc.tab].lastAccessedAt = max(trails[loc.trail].tabs[loc.tab].lastAccessedAt, now)
+            trails[loc.trail].historyAt = nil
             changed = true
         }
         return changed
+    }
+
+    /// Brings back every closed tab of a fully closed row, in place and unloaded, as if the row was just
+    /// used. The row keeps its id, tab order, name and mark, and leaves the closed-rows history.
+    /// Does nothing to a row that still has open tabs.
+    mutating func reopenWholeRow(at t: Int, now: Date) {
+        guard trails.indices.contains(t), !trails[t].hasOpenTabs else { return }
+        for i in trails[t].tabs.indices where trails[t].tabs[i].isClosed {
+            trails[t].tabs[i].closedAt = nil
+            // Counts as used now, so the sweep does not close the row again at once.
+            trails[t].tabs[i].lastAccessedAt = max(trails[t].tabs[i].lastAccessedAt, now)
+        }
+        trails[t].historyAt = nil
     }
 
     /// True when every closed tab in `ids` was closed no earlier than any other closed tab in the map,

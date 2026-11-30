@@ -91,7 +91,7 @@ struct TabBar: View {
             WindowDragArea()
                 .frame(width: 10)
             HStack(spacing: 2) {
-                BarButton(symbol: "plus", help: "New tab in this row (⌥⌘T)", enabled: true) {
+                BarButton(symbol: "plus", help: "New tab in this row (⌥T)", enabled: true) {
                     store.newTabInTrail()
                 }
                 BarButton(symbol: "square.grid.3x2", help: "Show the tab map (⌘E)", enabled: true) {
@@ -315,6 +315,7 @@ private struct TabBarItem: View {
             Button("Close Other Tabs in This Row") { store.closeOtherTabs(inRowOf: tab.id) }
             Divider()
             Button(tab.pinned ? "Unpin Tab" : "Pin Tab (Never Auto-Close)") { store.togglePin(tab.id) }
+            MuteMenuItem(tabID: tab.id)
             if let url = tab.url {
                 Button("Copy Address") {
                     NSPasteboard.general.clearContents()
@@ -335,11 +336,15 @@ private struct TabBarItem: View {
                     .truncationMode(.tail)
                     .frame(maxWidth: .infinity, alignment: isActive ? .center : .leading)
                 // Balances the icon so a centred title sits in the middle of the tab.
-                Color.clear.frame(width: isActive ? 16 : 0, height: 1)
+                // (A speaker takes its place while the tab plays sound or is muted: TabAudio.swift.)
+                TabBarSoundSlot(tabID: tab.id, balance: isActive ? 16 : 0)
             }
             .padding(.horizontal, 8)
         } else {
             closeOrIcon
+                .overlay(alignment: .topTrailing) {
+                    TabSoundButton(tabID: tab.id, size: 7, chip: true).offset(x: 8, y: -7)
+                }
         }
     }
 

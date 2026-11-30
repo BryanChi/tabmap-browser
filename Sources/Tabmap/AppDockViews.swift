@@ -139,6 +139,9 @@ struct DockIcons: View {
     var onDark = false
     /// Also name the page open on top of an app, beside its icon.
     var namesPeek = false
+    /// Where key hints for ⌘1…⌘9 go: under the icons, or above them in the bottom pill (KeyHints.swift).
+    var hintScope: HintScope = .page
+    var hintEdge: HintEdge = .below
 
     var body: some View {
         ForEach(Array(dock.shelf.apps.enumerated()), id: \.element.id) { index, app in
@@ -153,6 +156,7 @@ struct DockIcons: View {
                 }
                     .contentShape(Rectangle())
                     .onTapGesture { dock.show(app.id) }
+                    .keyHintSpot("dock:\(index + 1)", scope: hintScope, edge: hintEdge)
                     .help(tooltip(app, page: page, index: index, peek: stack.last))
                     .contextMenu {
                         Button("Reload") { dock.reload(app.id) }
@@ -205,7 +209,7 @@ struct AppDockOverviewRow: View {
         if !dock.shelf.apps.isEmpty {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 14) {
-                    DockIcons(size: 40, namesPeek: true)
+                    DockIcons(size: 40, namesPeek: true, hintScope: .map)
                 }
                 .padding(.vertical, 10)
                 .padding(.horizontal, 24)
@@ -219,9 +223,12 @@ struct AppDockOverviewRow: View {
 /// The floating dock: slides up when the pointer or a swipe reaches the bottom edge.
 struct AppDockPill: View {
     @ObservedObject private var dock = AppDock.shared
+    @ObservedObject private var hints = KeyHints.shared
 
     var body: some View {
-        let shown = dock.pillShown && !dock.shelf.apps.isEmpty
+        // Key hints bring it up too, to show each app's number.
+        let hinting = hints.active && !BrowserStore.shared.overviewShown
+        let shown = (dock.pillShown || hinting) && !dock.shelf.apps.isEmpty
         HStack(spacing: 9) {
             if dock.isFront {
                 Button { dock.sendToBack() } label: {
@@ -236,7 +243,7 @@ struct AppDockPill: View {
                     .fill(Color.white.opacity(0.18))
                     .frame(width: 1, height: 18)
             }
-            DockIcons(size: 30, onDark: true)
+            DockIcons(size: 30, onDark: true, hintEdge: .above)
         }
         .padding(.horizontal, 12)
         .frame(height: 44)

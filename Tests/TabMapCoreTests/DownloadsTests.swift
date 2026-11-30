@@ -79,8 +79,11 @@ final class DownloadsTests: XCTestCase {
     func testSearchLayoutKeepsClosedRowsBelowTheHorizon() {
         var map = TabMap()
         let a = map.openRoot(url: u("alpha"), title: "Alpha", now: t0)
+        // Two pages, so the closed row stays below the horizon (single-page ones go to the history).
+        let a2 = map.openChild(of: a, url: u("alpha2"), title: "Alpha 2", now: t0, activate: false)!
         _ = map.openRoot(url: u("beta"), title: "Beta", now: at(1))
         map.close(a, now: at(2))
+        map.close(a2, now: at(2))
         let found = map.layout(matching: "report", alsoShowing: [a])
         XCTAssertTrue(found.open.isEmpty)
         XCTAssertEqual(found.archived.map { $0.tabs.map(\.id) }, [[a]])

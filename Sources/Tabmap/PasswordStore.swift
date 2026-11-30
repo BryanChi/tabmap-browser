@@ -8,6 +8,8 @@ import TabMapCore
 /// Passwords app). Only usernames are read up front; a password is read when it is filled, after
 /// Touch ID or the Mac's password when that setting is on.
 ///
+/// Each profile keeps its own logins: see `ProfileKeychain` below.
+///
 /// Why not iCloud Keychain: macOS has no public API that lets a third-party browser read the
 /// Passwords app's logins. See README "Passwords and passkeys" for the paths that need Apple.
 @MainActor
@@ -61,16 +63,7 @@ final class PasswordStore: ObservableObject {
         var seen = Set<String>()
         let lastUsed = UserDefaults.standard.dictionary(forKey: Self.lastUsedKey) as? [String: Double] ?? [:]
         for proto in [kSecAttrProtocolHTTPS, kSecAttrProtocolHTTP] {
-            let query: [String: Any] = [
-                kSecClass as String: kSecClassInternetPassword,
-                kSecAttrProtocol as String: proto,
-                kSecMatchLimit as String: kSecMatchLimitAll,
-                kSecReturnAttributes as String: true,
-            ]
-            var result: CFTypeRef?
-            guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
-                  let items = result as? [[String: Any]] else { continue }
-            for item in items {
+            for item in ProfileKeychain.items([kSecAttrProtocol as String: proto]) {
                 guard let server = item[kSecAttrServer as String] as? String,
                       let host = LoginDomain.normalizedHost(server) else { continue }
                 let account = item[kSecAttrAccount as String] as? String ?? ""
@@ -131,21 +124,10 @@ final class PasswordStore: ObservableObject {
     }
 
     nonisolated private static func readPassword(host: String, account: String) throws -> Data {
-        for server in [host, "www." + host] {
-            let query: [String: Any] = [
-                kSecClass as String: kSecClassInternetPassword,
-                kSecAttrServer as String: server,
-                kSecAttrAccount as String: account,
-                kSecMatchLimit as String: kSecMatchLimitOne,
-                kSecReturnData as String: true,
-            ]
-            var result: CFTypeRef?
-            let status = SecItemCopyMatching(query as CFDictionary, &result)
-            if status == errSecSuccess, let data = result as? Data { return data }
-            if status == errSecUserCanceled || status == errSecAuthFailed { throw StoreError.cancelled }
-            if status != errSecItemNotFound { throw StoreError.keychain(status) }
+        guard let item = ProfileKeychain.find(host: host, account: account) else {
+            throw StoreError.keychain(errSecItemNotFound)
         }
-        throw StoreError.keychain(errSecItemNotFound)
+        return try ProfileKeychain.data(of: item)
     }
 
     // MARK: Writing
@@ -157,30 +139,16 @@ final class PasswordStore: ObservableObject {
         guard let host = LoginDomain.normalizedHost(rawHost) else { throw StoreError.keychain(errSecParam) }
         let account = username.trimmingCharacters(in: .whitespacesAndNewlines)
         let data = Data(password.utf8)
-        let match: [String: Any] = [
-            kSecClass as String: kSecClassInternetPassword,
-            kSecAttrServer as String: host,
-            kSecAttrAccount as String: account,
-        ]
-        if let existing = try? Self.readPassword(host: host, account: account) {
+        // The item may have been saved under "www."; `find` returns whichever of this profile's holds it.
+        if let item = ProfileKeychain.find(host: host, account: account),
+           let existing = try? ProfileKeychain.data(of: item) {
             if existing == data { return .unchanged }
-            var query = match
-            // The item may have been saved under "www."; update whichever holds it.
-            if SecItemCopyMatching(match as CFDictionary, nil) != errSecSuccess {
-                query[kSecAttrServer as String] = "www." + host
-            }
-            let status = SecItemUpdate(query as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+            let status = ProfileKeychain.update(item, data: data)
             guard status == errSecSuccess else { throw StoreError.keychain(status) }
             reload()
             return .updated
         }
-        var add = match
-        add[kSecAttrProtocol as String] = secure ? kSecAttrProtocolHTTPS : kSecAttrProtocolHTTP
-        add[kSecAttrPath as String] = ""
-        add[kSecAttrLabel as String] = host
-        add[kSecValueData as String] = data
-        if let note, !note.isEmpty { add[kSecAttrComment as String] = note }
-        let status = SecItemAdd(add as CFDictionary, nil)
+        let status = ProfileKeychain.add(host: host, account: account, data: data, secure: secure, note: note)
         guard status == errSecSuccess else { throw StoreError.keychain(status) }
         reload()
         return .added
@@ -188,13 +156,10 @@ final class PasswordStore: ObservableObject {
 
     func delete(_ login: SavedLogin) throws {
         for server in [login.host, "www." + login.host] {
-            let query: [String: Any] = [
-                kSecClass as String: kSecClassInternetPassword,
-                kSecAttrServer as String: server,
-                kSecAttrAccount as String: login.username,
-            ]
-            let status = SecItemDelete(query as CFDictionary)
-            if status != errSecSuccess && status != errSecItemNotFound { throw StoreError.keychain(status) }
+            for item in ProfileKeychain.items([kSecAttrServer as String: server, kSecAttrAccount as String: login.username]) {
+                let status = ProfileKeychain.delete(item)
+                if status != errSecSuccess && status != errSecItemNotFound { throw StoreError.keychain(status) }
+            }
         }
         reload()
     }
@@ -229,4 +194,83 @@ final class PasswordStore: ObservableObject {
     }
 
     var neverSaveSites: [String] { UserDefaults.standard.stringArray(forKey: Self.neverSaveKey) ?? [] }
+}
+
+// MARK: - Per-profile keychain access
+
+/// The keychain calls for this process's profile. The default profile owns the untagged internet
+/// passwords (what it saw before profiles, plus what other apps save); other profiles tag theirs with a
+/// security domain (`ProfilePasswords.tag`) and query only that. Since a Personal item and a Work item
+/// can share server and account, updates and deletes go through each item's persistent reference
+/// rather than a server/account query, so they only touch the item this profile listed.
+enum ProfileKeychain {
+    private static var profile: Profile { ProfileContext.current.profile }
+
+    /// Attributes (with persistent reference) of this profile's internet passwords matching `match`.
+    static func items(_ match: [String: Any]) -> [[String: Any]] {
+        var query = match
+        query[kSecClass as String] = kSecClassInternetPassword
+        query[kSecMatchLimit as String] = kSecMatchLimitAll
+        query[kSecReturnAttributes as String] = true
+        query[kSecReturnPersistentRef as String] = true
+        let profile = profile
+        if let tag = ProfilePasswords.tag(for: profile) { query[kSecAttrSecurityDomain as String] = tag }
+        var result: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
+              let found = result as? [[String: Any]] else { return [] }
+        return found.filter {
+            $0[kSecValuePersistentRef as String] is Data &&
+                ProfilePasswords.belongs(securityDomain: $0[kSecAttrSecurityDomain as String] as? String, to: profile)
+        }
+    }
+
+    /// This profile's login for `account` on `host`, saved under the host or its "www." form.
+    static func find(host: String, account: String) -> [String: Any]? {
+        for server in [host, "www." + host] {
+            if let item = items([kSecAttrServer as String: server, kSecAttrAccount as String: account]).first {
+                return item
+            }
+        }
+        return nil
+    }
+
+    static func data(of item: [String: Any]) throws -> Data {
+        var query = reference(item)
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        if status == errSecSuccess, let data = result as? Data { return data }
+        if status == errSecUserCanceled || status == errSecAuthFailed { throw PasswordStore.StoreError.cancelled }
+        throw PasswordStore.StoreError.keychain(status == errSecSuccess ? errSecDecode : status)
+    }
+
+    static func update(_ item: [String: Any], data: Data) -> OSStatus {
+        SecItemUpdate(reference(item) as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+    }
+
+    static func delete(_ item: [String: Any]) -> OSStatus {
+        SecItemDelete(reference(item) as CFDictionary)
+    }
+
+    /// Adds a login for this profile: server = host, account = username, label = host.
+    static func add(host: String, account: String, data: Data, secure: Bool, note: String?) -> OSStatus {
+        var item: [String: Any] = [
+            kSecClass as String: kSecClassInternetPassword,
+            kSecAttrServer as String: host,
+            kSecAttrAccount as String: account,
+            kSecAttrProtocol as String: secure ? kSecAttrProtocolHTTPS : kSecAttrProtocolHTTP,
+            kSecAttrPath as String: "",
+            kSecAttrLabel as String: host,
+            kSecValueData as String: data,
+        ]
+        if let note, !note.isEmpty { item[kSecAttrComment as String] = note }
+        if let tag = ProfilePasswords.tag(for: profile) { item[kSecAttrSecurityDomain as String] = tag }
+        return SecItemAdd(item as CFDictionary, nil)
+    }
+
+    private static func reference(_ item: [String: Any]) -> [String: Any] {
+        [kSecClass as String: kSecClassInternetPassword,
+         kSecValuePersistentRef as String: item[kSecValuePersistentRef as String] as Any]
+    }
 }

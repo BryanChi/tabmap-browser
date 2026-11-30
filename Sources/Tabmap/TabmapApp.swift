@@ -7,20 +7,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillFinishLaunching(_ notification: Notification) {
         // Links from other apps. Installed this early so a link that launches Tabmap is not lost.
         ExternalLinks.shared.install()
+        PrivateWindow.prepareProcess()
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Needed when launched with `swift run`, where there is no app bundle to say this is a regular app.
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
+        ProfileSwitcher.shared.didLaunch()
+        PrivateWindow.start()
+        Handoff.shared.start()
+        CloudSync.shared.start()
         // The local server Claude connects to, when "Let Claude control Tabmap" is on.
         AgentControl.shared.startIfEnabled()
+    }
+
+    /// Handoff from another device: a page from Safari on your iPhone or another Mac.
+    func application(_ application: NSApplication, willContinueUserActivityWithType userActivityType: String) -> Bool {
+        userActivityType == NSUserActivityTypeBrowsingWeb
+    }
+
+    func application(_ application: NSApplication, continue userActivity: NSUserActivity,
+                     restorationHandler: @escaping ([any NSUserActivityRestoring]) -> Void) -> Bool {
+        Handoff.shared.receive(userActivity)
+    }
+
+    /// Right-click on the Dock icon: jump to any profile.
+    func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
+        ProfileSwitcher.shared.dockMenu()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         BrowserStore.shared.persistEverything()
         DownloadStore.shared.saveNow()
         BookmarkStore.shared.saveNow()
+        SessionKeeper.shared.cleanExit()
+        PrivateWindow.discard()  // last: a private window forgets everything it just saved
     }
 
     /// Web pages (.html files opened with Tabmap, or links) open as pages, remembering the app that sent them.
@@ -46,6 +68,9 @@ struct TabmapApp: App {
     @ObservedObject private var store = BrowserStore.shared
     @ObservedObject private var dock = AppDock.shared
     @ObservedObject private var blocker = ContentBlocker.shared
+    @ObservedObject private var reader = ReaderController.shared
+    @ObservedObject private var darkPages = DarkPages.shared
+    @ObservedObject private var blueLight = BlueLightFilter.shared
 
     var body: some Scene {
         Window("Tabmap", id: "main") {
@@ -59,86 +84,183 @@ struct TabmapApp: App {
         .commands {
             CommandGroup(replacing: .newItem) {
                 Button("New Trail") { store.newTrail() }
-                    .keyboardShortcut("t", modifiers: [.command])
+                    .shortcut(.newTrail)
                 Button("New Tab in This Trail") { store.newTabInTrail() }
-                    .keyboardShortcut("t", modifiers: [.command, .option])
+                    .shortcut(.newTabInTrail)
+                Button("New Private Window") { PrivateWindow.open() }
+                    .shortcut(.newPrivateWindow)
                 Button("Duplicate Tab") { store.duplicateActiveTab() }
-                    .keyboardShortcut("d", modifiers: [.command, .shift])
+                    .shortcut(.duplicateTab)
                 Button("Open Location") { store.focusAddress() }
-                    .keyboardShortcut("l", modifiers: [.command])
+                    .shortcut(.openLocation)
                 Divider()
                 Button("Close Tab") { store.closeActiveTab() }
-                    .keyboardShortcut("w", modifiers: [.command])
+                    .shortcut(.closeTab)
                 Button("Reopen Closed Tab") { store.reopenLastClosed() }
-                    .keyboardShortcut("t", modifiers: [.command, .shift])
+                    .shortcut(.reopenClosed)
+            }
+            CommandGroup(replacing: .printItem) {
+                PrintMenuItems()
+            }
+            CommandGroup(after: .importExport) {
+                Button("Import from Another Browser…") { BrowserImporter.shared.show() }
+                    .shortcut(.importBrowser)
+                Button("Import Exported Files…") { BrowserImporter.shared.chooseFiles() }
+                    .shortcut(.importFiles)
+            }
+            CommandGroup(after: .appInfo) {
+                MakeDefaultBrowserMenuItem()
+                    .shortcut(.makeDefaultBrowser)
             }
             CommandGroup(after: .sidebar) {
                 Button("Show Tab Map") { store.toggleOverview() }
-                    .keyboardShortcut("e", modifiers: [.command])
+                    .shortcut(.showMap)
+                Button("Rows on Your Other Macs") { CloudSync.shared.togglePanel() }
+                    .shortcut(.otherMacs)
                 Button("Downloads") { DownloadStore.shared.togglePanel() }
-                    .keyboardShortcut("l", modifiers: [.command, .option])
+                    .shortcut(.downloads)
                 Button(store.sidebarShown ? "Unpin Map Sidebar" : "Pin Map Sidebar Open") {
                     store.sidebarShown.toggle()
                 }
-                .keyboardShortcut("s", modifiers: [.command, .shift])
+                .shortcut(.pinSidebar)
                 Button(store.tabBarShown ? "Hide Tab Bar" : "Show Tab Bar") { store.tabBarShown.toggle() }
+                    .shortcut(.toggleTabBar)
+                Button("Closed Rows") { ClosedRowsWindow.shared.toggle() }
+                    .shortcut(.closedRows)
+                Menu("Sort Rows By") {
+                    ForEach(ShortcutAction.sortOrders, id: \.0) { action, order in
+                        Button((store.map.settings.rowOrder == order ? "✓ " : "") + order.label) { store.sortRows(order) }
+                            .shortcut(action)
+                    }
+                }
                 Divider()
                 Button("Reload Page") { store.reload() }
-                    .keyboardShortcut("r", modifiers: [.command])
+                    .shortcut(.reload)
+                Button("Sleep Background Tabs") { store.sleepBackgroundTabs() }
+                    .shortcut(.sleepBackgroundTabs)
                 Button(blocker.isBlocking(on: store.frontURL) || !blocker.enabled
                        ? "Allow Ads and Trackers on This Site" : "Block Ads and Trackers on This Site") {
                     blocker.toggleSite(of: store.frontURL)
                 }
                 .disabled(!blocker.enabled || store.frontURL?.host == nil)
+                .shortcut(.adBlockSite)
+                Divider()
+                Button(reader.isShown ? "Hide Reader" : "Show Reader") { reader.toggle() }
+                    .shortcut(.reader)
+                Button("Picture in Picture") { PictureInPicture.shared.toggleFront() }
+                    .shortcut(.pictureInPicture)
+                TranslateMenuItem()
+                Divider()
+                Button("Zoom In") { SiteZoom.zoomIn(store.frontWebView) }
+                    .disabled(store.frontWebView == nil)
+                    .shortcut(.zoomIn)
+                Button("Zoom Out") { SiteZoom.zoomOut(store.frontWebView) }
+                    .disabled(store.frontWebView == nil)
+                    .shortcut(.zoomOut)
+                Button("Actual Size") { SiteZoom.reset(store.frontWebView) }
+                    .disabled(store.frontWebView == nil)
+                    .shortcut(.actualSize)
+                Button("Site Settings…") { SiteSettingsButton.openPanel() }
+                    .disabled(SiteRules.siteKey(for: store.frontURL) == nil)
+                    .shortcut(.siteSettings)
+                Divider()
+                Button(darkPages.isOn(for: store.frontURL) ? "Show This Site's Own Colors" : "Dark Pages on This Site") {
+                    darkPages.toggleSite(of: store.frontURL)
+                }
+                .shortcut(.darkPagesSite)
+                Button(darkPages.enabled ? "Turn Off Dark Pages Everywhere" : "Dark Pages Everywhere") {
+                    darkPages.enabled.toggle()
+                }
+                .shortcut(.darkPagesEverywhere)
+                Button(blueLight.isActive ? "Turn Off Blue Light Filter" : "Blue Light Filter") {
+                    blueLight.toggle()
+                }
+                .shortcut(.blueLightFilter)
+                Divider()
+                Button("AI Panel") { AIPanel.shared.toggle() }
+                    .shortcut(.aiPanel)
+                Button("Add This Page to AI Panel") { AIPanel.shared.addFromShortcut(.page) }
+                    .shortcut(.aiAddPage)
+                Button("Add This Row to AI Panel") { AIPanel.shared.addFromShortcut(.lane) }
+                    .shortcut(.aiAddLane)
                 Divider()
             }
             CommandMenu("Go") {
                 Button("Back") { store.goBack() }
-                    .keyboardShortcut("[", modifiers: [.command])
+                    .shortcut(.back)
                 Button("Forward") { store.goForward() }
-                    .keyboardShortcut("]", modifiers: [.command])
+                    .shortcut(.forward)
+                Button("History of This Tab") { store.toggleHistoryMenu() }
+                    .shortcut(.historyMenu)
                 Divider()
                 Button("Tab to the Left") { store.move(.left) }
-                    .keyboardShortcut(.leftArrow, modifiers: [.command, .option])
+                    .shortcut(.tabLeft)
                 Button("Tab to the Right") { store.move(.right) }
-                    .keyboardShortcut(.rightArrow, modifiers: [.command, .option])
+                    .shortcut(.tabRight)
                 Button("Trail Above") { store.move(.up) }
-                    .keyboardShortcut(.upArrow, modifiers: [.command, .option])
+                    .shortcut(.trailAbove)
                 Button("Trail Below") { store.move(.down) }
-                    .keyboardShortcut(.downArrow, modifiers: [.command, .option])
+                    .shortcut(.trailBelow)
                 Divider()
                 ForEach(1..<10) { number in
                     Button(number == 9 ? "Last Tab in Row" : "Tab \(number) in Row") { store.selectTabInRow(number) }
-                        .keyboardShortcut(KeyEquivalent(Character(String(number))), modifiers: [.control])
+                        .shortcut(ShortcutAction.tabs[number - 1])
                 }
                 Divider()
                 Button(dock.isFront ? "Move App Back to the Map" : "Keep Tab in Dock") {
                     dock.toggleDockForFront()
                 }
-                .keyboardShortcut("p", modifiers: [.command, .shift])
+                .shortcut(.keepInDock)
                 Button(store.activeSplit != nil ? "Separate Side-by-Side Tabs" : "View Side by Side with Next Tab") {
                     store.toggleSplit()
                 }
-                .keyboardShortcut("\\", modifiers: [.command])
+                .shortcut(.sideBySide)
                 Divider()
                 Button(store.map.activeTab?.pinned == true ? "Unpin Tab" : "Pin Tab (Never Auto-Close)") {
                     if let id = store.map.activeTabID { store.togglePin(id) }
                 }
+                .shortcut(.pinTab)
+                Button(store.currentTabMuted ? "Unmute Tab" : "Mute Tab") { store.toggleMuteCurrentTab() }
+                    .shortcut(.muteTab)
+            }
+            CommandMenu("Row") {
+                Button("Rename Row…") { store.renameFrontRow() }
+                    .shortcut(.renameRow)
+                Button("Star Row") { store.withFrontRow { RowControls.shared.toggleStar($0) } }
+                    .shortcut(.starRow)
+                Button("Keep Row Open") { store.withFrontRow { RowControls.shared.toggleKeep($0) } }
+                    .shortcut(.keepRow)
+                Button("Sleep Row") { store.withFrontRow { RowControls.shared.sleepRow($0) } }
+                    .shortcut(.sleepRow)
+                Divider()
+                Button("Close Row") { store.withFrontRow { RowControls.shared.closeRow($0) } }
+                    .shortcut(.closeRow)
             }
             CommandMenu("Bookmarks") {
                 Button("Bookmark This Page") { BookmarkStore.shared.bookmarkFrontPage() }
-                    .keyboardShortcut("d", modifiers: [.command])
+                    .shortcut(.bookmarkPage)
                 Button("Bookmark This Row") { BookmarkStore.shared.bookmarkCurrentRow() }
-                    .keyboardShortcut("b", modifiers: [.command, .shift])
+                    .shortcut(.bookmarkRow)
                 Divider()
                 Button("Show Bookmarks") { BookmarkStore.shared.toggleBoard() }
-                    .keyboardShortcut("b", modifiers: [.command])
+                    .shortcut(.showBookmarks)
+            }
+            CommandMenu("Profiles") {
+                ProfileMenuItems(withShortcuts: true)
+            }
+            CommandMenu("Develop") {
+                DevelopMenuItems()
             }
         }
 
         Settings {
-            SettingsView()
-                .environmentObject(store)
+            TabView {
+                SettingsView()
+                    .environmentObject(store)
+                    .tabItem { Label("General", systemImage: "gearshape") }
+                ShortcutsSettingsView()
+                    .tabItem { Label("Shortcuts", systemImage: "keyboard") }
+            }
         }
     }
 }

@@ -240,7 +240,7 @@ extension TabMap {
                                 excluding: Set<String> = [],
                                 limit: Int = 5,
                                 consider: Int = 40) -> [MergeCandidate] {
-        let rows = Array(layout().open.prefix(consider))
+        let rows = Array(layout(order: .lastUsed).open.prefix(consider))
         guard rows.count >= 2 else { return [] }
         // Clues come from the stored row, not a filtered copy.
         let clues = rows.map { TrailSimilarity.clues(of: $0) }

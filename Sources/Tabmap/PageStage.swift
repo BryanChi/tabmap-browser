@@ -263,7 +263,12 @@ final class PageStageView: NSView {
     private(set) var incoming: PageKey?
 
     /// Set by the gesture navigator while it is moving things; the stage then leaves the layout alone.
-    var busy = false
+    /// A resize that comes in meanwhile (the search switch bar appearing) is caught up on afterwards,
+    /// or the page would keep its old height and lose its top under the bar.
+    var busy = false {
+        didSet { if !busy, resizedWhileBusy { resizedWhileBusy = false; settle() } }
+    }
+    private var resizedWhileBusy = false
 
     /// Gap between two pages during a swipe.
     static let gap: CGFloat = 28
@@ -284,7 +289,7 @@ final class PageStageView: NSView {
 
     override func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(newSize)
-        guard !busy else { return }
+        guard !busy else { resizedWhileBusy = true; return }
         settle()
     }
 
@@ -413,6 +418,78 @@ final class PageStageView: NSView {
         incoming = nil
         settle()
         schedulePrune()
+    }
+
+    // MARK: Background tabs
+
+    /// A ⌘-clicked link or picture (`image`, sitting at `rect` in stage coordinates) pops up off the
+    /// page and flies out to the right edge, towards where its new tab now sits in the row.
+    /// Plain Core Animation layers, so the whole flight runs on the render server without relayout.
+    func flyToBackground(_ image: NSImage, from rect: CGRect) {
+        guard rect.width > 2, rect.height > 2, let host = layer else { return }
+        let scaleFactor = window?.backingScaleFactor ?? 2
+
+        // The container carries the shadow; the content clips the picture to rounded corners.
+        let container = CALayer()
+        container.frame = rect
+        container.zPosition = 1000
+        container.shadowColor = NSColor.black.cgColor
+        container.shadowOpacity = 0
+        container.shadowRadius = 12
+        container.shadowOffset = CGSize(width: 0, height: -5)
+        container.shadowPath = CGPath(roundedRect: CGRect(origin: .zero, size: rect.size),
+                                      cornerWidth: 6, cornerHeight: 6, transform: nil)
+        let content = CALayer()
+        content.frame = CGRect(origin: .zero, size: rect.size)
+        content.contents = image.layerContents(forContentsScale: scaleFactor)
+        content.contentsScale = scaleFactor
+        content.contentsGravity = .resize
+        content.cornerRadius = 6
+        content.masksToBounds = true
+        container.addSublayer(content)
+
+        let start = CGPoint(x: rect.midX, y: rect.midY)
+        let lifted = CGPoint(x: start.x, y: start.y + 6)
+        let endScale = min(1, 80 / max(rect.width, rect.height))
+        let end = CGPoint(x: bounds.width + rect.width * endScale / 2 + 16,
+                          y: min(bounds.height - 30, start.y + 50))
+        // The pop takes the first 30%, the flight the rest.
+        let popEnd: NSNumber = 0.3
+        let duration: CFTimeInterval = 0.68
+        let easeOut = CAMediaTimingFunction(controlPoints: 0.2, 0.9, 0.3, 1)
+        let flight = CAMediaTimingFunction(controlPoints: 0.55, 0, 0.8, 0.4)
+
+        let scale = CAKeyframeAnimation(keyPath: "transform.scale")
+        scale.values = [1, 1.1, endScale]
+        scale.keyTimes = [0, popEnd, 1]
+        scale.timingFunctions = [easeOut, flight]
+
+        let position = CAKeyframeAnimation(keyPath: "position")
+        position.values = [start, lifted, end].map { NSValue(point: $0) }
+        position.keyTimes = [0, popEnd, 1]
+        position.timingFunctions = [easeOut, flight]
+
+        let shadow = CAKeyframeAnimation(keyPath: "shadowOpacity")
+        shadow.values = [0, 0.35, 0.15]
+        shadow.keyTimes = [0, popEnd, 1]
+        shadow.timingFunctions = [easeOut, flight]
+
+        let fade = CAKeyframeAnimation(keyPath: "opacity")
+        fade.values = [1, 1, 0.4]
+        fade.keyTimes = [0, 0.55, 1]
+
+        let group = CAAnimationGroup()
+        group.animations = [scale, position, shadow, fade]
+        group.duration = duration
+        group.fillMode = .forwards
+        group.isRemovedOnCompletion = false
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        CATransaction.setCompletionBlock { container.removeFromSuperlayer() }
+        host.addSublayer(container)
+        container.add(group, forKey: "fly")
+        CATransaction.commit()
     }
 
     // MARK: Zooming

@@ -20,7 +20,7 @@ final class RowControls: ObservableObject {
     @Published private(set) var banner: Banner?
     /// The row whose name is being edited in place.
     @Published private(set) var renaming: TrailID?
-    /// The row whose "Other Emoji…" field is open.
+    /// The row whose emoji picker is open. The overview's keys are left alone while it is.
     @Published var pickingMark: TrailID?
 
     /// The last row closed as a whole, for ⇧⌘T. Outlives the banner.
@@ -96,6 +96,20 @@ final class RowControls: ObservableObject {
         store.choose(landing)
     }
 
+    /// The trash button on a closed row: the row leaves the map for the closed-rows history.
+    func deleteRow(_ id: TrailID) {
+        withAnimation(.spring(response: 0.35, dampingFraction: 0.86)) {
+            store.editMap { $0.moveToHistory(trail: id, now: Date()) }
+        }
+    }
+
+    /// Puts a row from the closed-rows history back in the map's closed section.
+    func restoreFromHistory(_ id: TrailID) {
+        withAnimation(.spring(response: 0.35, dampingFraction: 0.86)) {
+            store.editMap { $0.restoreFromHistory(trail: id, now: Date()) }
+        }
+    }
+
     /// Removes a closed row from the map for good.
     func forgetRow(_ id: TrailID) {
         guard let trail = store.map.trail(id), !trail.hasOpenTabs else { return }
@@ -156,6 +170,7 @@ final class RowControls: ObservableObject {
 
     func setMark(_ id: TrailID, _ mark: String?) {
         if pickingMark == id { pickingMark = nil }
+        if let mark { EmojiRecents.shared.use(mark) }
         store.editMap { map in
             map.setMark(trail: id, mark)
             return true
@@ -220,7 +235,7 @@ final class RowControls: ObservableObject {
 // MARK: Views
 
 /// A row with its name above it. With the pointer over the row, its controls show at the end of the name line
-/// (or over the row's top-right corner when it has no name yet). Double-click the name to rename it.
+/// (or over the row's top-right corner when it has no name yet). Click the name to rename it.
 struct RowFrame<Row: View>: View {
     @ObservedObject private var controls = RowControls.shared
     let trail: Trail
@@ -229,7 +244,12 @@ struct RowFrame<Row: View>: View {
     /// The row's name as drawn by the map; nil when the row has none.
     let label: AnyView?
     let row: () -> Row
-    @State private var hovering = false
+    @State private var pointerInside = false
+    @State private var leaveTask: Task<Void, Never>?
+    @ObservedObject private var hold = RowHoverHold.shared
+    /// The row counts as hovered while the pointer is over it, and while a popover from one of its
+    /// buttons is open (the popover takes the pointer, which would otherwise hide the buttons under it).
+    private var hovering: Bool { pointerInside || hold.trail == trail.id }
 
     /// A marked row always gets a name line, so its mark shows; an unnamed one uses its first tab's title.
     private var nameLine: AnyView? {
@@ -251,11 +271,12 @@ struct RowFrame<Row: View>: View {
             if controls.renaming == trail.id {
                 RowNameField(trail: trail, style: style)
             } else if let line {
-                HStack(spacing: 6) {
-                    if let mark = trail.mark {
-                        RowMarkBadge(trail: trail, mark: mark, style: style)
-                    }
+                HStack(spacing: 2) {
+                    RowMarkSlot(trail: trail, style: style, archived: archived, hovering: hovering)
                     line
+                        .contentShape(Rectangle())
+                        .onTapGesture { controls.startRename(trail.id) }
+                        .rowDragHandle(trail: trail.id, style: style, enabled: !archived)
                     RowDownloadBadge(trailID: trail.id, style: style)
                         .padding(.leading, 4)
                     Spacer(minLength: 0)
@@ -264,16 +285,13 @@ struct RowFrame<Row: View>: View {
                         .allowsHitTesting(hovering)
                 }
                 .contentShape(Rectangle())
-                .onTapGesture(count: 2) { controls.startRename(trail.id) }
                 .contextMenu { RowMenuItems(trail: trail, archived: archived) }
             }
             row()
                 .overlay(alignment: style == .cards ? .topTrailing : .trailing) {
                     if line == nil, controls.renaming != trail.id, hovering {
-                        RowButtons(trail: trail, style: style, archived: archived, hovering: hovering)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 4)
-                            .background(Capsule().fill(.regularMaterial))
+                        RowButtons(trail: trail, style: style, archived: archived, hovering: hovering,
+                                   hasNameLine: false)
                             .padding(style == .cards ? 8 : 4)
                             .transition(.opacity)
                     }
@@ -282,13 +300,26 @@ struct RowFrame<Row: View>: View {
         .padding(trail.mark == nil ? 0 : (style == .cards ? 6 : 3))
         .background(markTint)
         .padding(trail.mark == nil ? 0 : (style == .cards ? -6 : -3))
+        .rowDragTarget(trail: trail.id, style: style, archived: archived)
         .popover(isPresented: Binding(get: { controls.pickingMark == trail.id },
                                       set: { if !$0, controls.pickingMark == trail.id { controls.pickingMark = nil } }),
                  arrowEdge: .bottom) {
-            RowEmojiField(trail: trail)
+            EmojiPicker(trail: trail)
         }
+        // The whole block takes the pointer, gaps between the name line and the row included,
+        // and leaving waits a moment, so crossing a gap never makes the buttons flicker away.
+        .contentShape(Rectangle())
         .onHover { inside in
-            withAnimation(.easeOut(duration: 0.12)) { hovering = inside }
+            leaveTask?.cancel()
+            if inside {
+                withAnimation(.easeOut(duration: 0.12)) { pointerInside = true }
+            } else {
+                leaveTask = Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 220_000_000)
+                    guard !Task.isCancelled else { return }
+                    withAnimation(.easeOut(duration: 0.12)) { pointerInside = false }
+                }
+            }
         }
     }
 
@@ -303,8 +334,39 @@ struct RowFrame<Row: View>: View {
     }
 }
 
+/// The fixed-width spot at the start of a row's name line: its star or emoji when it has one, an outline star
+/// to add one while the pointer is over an unmarked row, and empty (but the same width) otherwise, so the
+/// name never shifts sideways.
+struct RowMarkSlot: View {
+    let trail: Trail
+    let style: MapStyle
+    let archived: Bool
+    let hovering: Bool
+
+    var body: some View {
+        ZStack {
+            if let mark = trail.mark {
+                RowMarkBadge(trail: trail, mark: mark, style: style)
+            } else if hovering, !archived {
+                Button { RowControls.shared.toggleStar(trail.id) } label: {
+                    Image(systemName: "star")
+                        .font(.system(size: style == .cards ? 11 : 10, weight: .semibold))
+                        .foregroundColor(.secondary)
+                        .frame(width: 14, height: 14)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Star this row (right-click for an emoji)")
+                .onRightClick { RowControls.shared.pickingMark = trail.id }
+                .transition(.opacity)
+            }
+        }
+        .frame(width: style == .cards ? 18 : 15, alignment: .center)
+    }
+}
+
 /// A row's star or emoji, always shown at the start of its name line. Click to remove it,
-/// right-click to pick another.
+/// right-click to pick another in the emoji picker.
 struct RowMarkBadge: View {
     let trail: Trail
     let mark: String
@@ -318,8 +380,7 @@ struct RowMarkBadge: View {
         }
         .buttonStyle(.plain)
         .help("Remove the mark (right-click for another emoji)")
-        .contextMenu { RowMarkMenuItems(trail: trail) }
-        .padding(.leading, 2)
+        .onRightClick { RowControls.shared.pickingMark = trail.id }
     }
 }
 
@@ -331,17 +392,36 @@ struct RowButtons: View {
     let archived: Bool
     /// The buttons are on screen. The sleep button, which watches every page load, is only built then.
     let hovering: Bool
+    /// The row has a name line, whose leading slot holds the star.
+    var hasNameLine = true
+    /// The glass bubbles start melted together and spread apart as the buttons appear.
+    @State private var spread = false
+
+    private var bubble: CGFloat { style == .cards ? 24 : 20 }
 
     var body: some View {
-        HStack(spacing: style == .cards ? 10 : 7) {
+        MapGlassGroup(spacing: style == .cards ? 10 : 8) {
+        HStack(spacing: spread ? 3 : -bubble * 0.6) {
             if archived {
                 icon("arrow.uturn.backward", help: "Reopen this row") { controls.reopenRow(trail.id) }
-            } else {
-                if trail.mark == nil {
-                    icon("star", help: "Star this row (right-click for an emoji)") { controls.toggleStar(trail.id) }
-                        .contextMenu { RowMarkMenuItems(trail: trail) }
+                icon("trash", help: "Delete this row from the map (it stays in Closed Rows history)") {
+                    controls.deleteRow(trail.id)
                 }
+            } else {
+                // The star for an unmarked row sits at the start of the name line (RowMarkSlot); only the
+                // overlay capsule of a row with no name line keeps it here, first.
+                if trail.mark == nil, !hasNameLine {
+                    icon("star", help: "Star this row (right-click for an emoji)") { controls.toggleStar(trail.id) }
+                        .onRightClick { controls.pickingMark = trail.id }
+                }
+                Image(systemName: "line.3.horizontal")
+                    .frame(width: 14, height: 14)
+                    .mapGlassBubble(bubble)
+                    .contentShape(Rectangle())
+                    .help("Drag to move this row up or down (switches rows to your own order)")
+                    .rowDragHandle(trail: trail.id, style: style)
                 icon("plus", help: "New tab in this row") { controls.newTab(in: trail.id) }
+                LaneHistoryButton(trailID: trail.id, style: style)
                 if hovering {
                     RowSleepButton(trail: trail, style: style)
                 }
@@ -363,19 +443,25 @@ struct RowButtons: View {
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
                 .fixedSize()
+                .mapGlassBubble(bubble)
                 .help("More for this row")
                 icon("xmark", help: "Close this row (⇧⌘T brings it back)") { controls.closeRow(trail.id) }
             }
         }
+        }
         .font(.system(size: style == .cards ? 11 : 10, weight: .semibold))
         .foregroundColor(.secondary)
+        .onAppear { spread = hovering }
+        .onChange(of: hovering) { shown in
+            withAnimation(.spring(response: 0.42, dampingFraction: 0.68)) { spread = shown }
+        }
     }
 
     private func icon(_ name: String, help: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: name)
                 .frame(width: 14, height: 14)
-                .contentShape(Rectangle())
+                .mapGlassBubble(bubble)
         }
         .buttonStyle(.plain)
         .help(help)
@@ -393,61 +479,10 @@ struct RowSleepButton: View {
             Button { RowControls.shared.sleepRow(trail.id) } label: {
                 Image(systemName: "moon")
                     .frame(width: 14, height: 14)
-                    .contentShape(Rectangle())
+                    .mapGlassBubble(style == .cards ? 24 : 20)
             }
             .buttonStyle(.plain)
             .help("Sleep this row (free memory, keep the tabs)")
-        }
-    }
-}
-
-/// The emoji choices for a row's mark: from a right-click on the star or the mark, and the row menu.
-struct RowMarkMenuItems: View {
-    let trail: Trail
-
-    static let choices = ["⭐️", "🔥", "📌", "💡", "✅", "❤️", "📚", "🛒", "✈️", "💼", "🎵", "🎮", "🧪", "📝", "🏠", "💰"]
-
-    var body: some View {
-        ForEach(Self.choices, id: \.self) { emoji in
-            Button(trail.mark == emoji ? "\(emoji)  ✓" : emoji) { RowControls.shared.setMark(trail.id, emoji) }
-        }
-        Divider()
-        Button("Other Emoji…") { RowControls.shared.pickingMark = trail.id }
-        if trail.mark != nil {
-            Button("Remove Mark") { RowControls.shared.setMark(trail.id, nil) }
-        }
-    }
-}
-
-/// "Other Emoji…": a one-character field with the system Character Viewer open beside it.
-/// The first emoji typed or picked becomes the row's mark.
-struct RowEmojiField: View {
-    let trail: Trail
-    @State private var text = ""
-    @FocusState private var focused: Bool
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text("Type or pick an emoji")
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundColor(.secondary)
-            TextField("🙂", text: $text)
-                .textFieldStyle(.roundedBorder)
-                .font(.system(size: 18))
-                .frame(width: 120)
-                .focused($focused)
-                .onChange(of: text) { value in
-                    let clean = value.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !clean.isEmpty { RowControls.shared.setMark(trail.id, clean) }
-                }
-                .onExitCommand { RowControls.shared.pickingMark = nil }
-        }
-        .padding(12)
-        .onAppear {
-            DispatchQueue.main.async {
-                focused = true
-                NSApp.orderFrontCharacterPalette(nil)
-            }
         }
     }
 }
@@ -466,15 +501,16 @@ struct RowMenuItems: View {
         if archived {
             Button("Reopen Row") { controls.reopenRow(trail.id) }
             Button("Rename Row…") { controls.startRename(trail.id) }
-            Menu("Mark with Emoji") { RowMarkMenuItems(trail: trail) }
+            Button("Mark with Emoji…") { controls.pickingMark = trail.id }
             Divider()
-            Button("Forget Row") { controls.forgetRow(trail.id) }
+            Button("Delete Row (Move to History)") { controls.deleteRow(trail.id) }
+            Button("Show Closed Rows History") { ClosedRowsWindow.shared.show() }
         } else {
             Button("New Tab in Row") { controls.newTab(in: trail.id) }
             Button("Sleep Row") { controls.sleepRow(trail.id) }
             Divider()
             Button(trail.mark == nil ? "Star Row" : "Remove Mark") { controls.toggleStar(trail.id) }
-            Menu("Mark with Emoji") { RowMarkMenuItems(trail: trail) }
+            Button("Mark with Emoji…") { controls.pickingMark = trail.id }
             Button("Rename Row…") { controls.startRename(trail.id) }
             if trail.namedByHand == true {
                 Button("Name Automatically") { controls.nameAutomatically(trail.id) }
@@ -489,12 +525,15 @@ struct RowMenuItems: View {
     }
 }
 
-/// Edits a row's name in place. Return saves, Esc cancels, clicking away saves.
-/// Clearing the name hands the row back to automatic naming.
+/// Edits a row's name in place, starting with the name as shown, all selected, so typing replaces it.
+/// Return saves, Esc cancels, clicking away saves. Clearing the name hands the row back to automatic naming.
 struct RowNameField: View {
     let trail: Trail
     let style: MapStyle
     @State private var text = ""
+    /// What the field started with. Saving it unchanged leaves the row as it was
+    /// (an unnamed row keeps showing its first tab's title without being named by hand).
+    @State private var original = ""
     @FocusState private var focused: Bool
 
     var body: some View {
@@ -502,18 +541,33 @@ struct RowNameField: View {
             .textFieldStyle(.plain)
             .font(.system(size: 11, weight: .semibold))
             .focused($focused)
-            .onSubmit { RowControls.shared.finishRename(trail.id, text) }
+            .onSubmit { save() }
             .onExitCommand { RowControls.shared.cancelRename() }
             .onChange(of: focused) { isFocused in
-                if !isFocused { RowControls.shared.finishRename(trail.id, text) }
+                if !isFocused { save() }
             }
             .onAppear {
-                text = trail.name ?? ""
-                DispatchQueue.main.async { focused = true }
+                text = RowControls.name(of: trail)
+                original = text
+                DispatchQueue.main.async {
+                    focused = true
+                    // Focus usually selects the whole field already; make sure, so typing replaces the name.
+                    DispatchQueue.main.async {
+                        (NSApp.keyWindow?.firstResponder as? NSTextView)?.selectAll(nil)
+                    }
+                }
             }
             .padding(.horizontal, 4)
             .padding(.vertical, 1)
             .background(RoundedRectangle(cornerRadius: 4).fill(Color.primary.opacity(0.07)))
+    }
+
+    private func save() {
+        if text == original {
+            RowControls.shared.cancelRename()
+        } else {
+            RowControls.shared.finishRename(trail.id, text)
+        }
     }
 }
 

@@ -61,8 +61,12 @@ final class SourceAppTests: XCTestCase {
     func testClosedTabsKeepTheirApp() {
         var map = TabMap()
         let a = map.openFromApp(url: URL(string: "https://a.com")!, app: slack, now: t0)
+        // Two pages, so the closed row stays below the horizon (single-page ones go to the history).
+        let a2 = map.openRoot(url: URL(string: "https://a2.com")!, now: t0, activate: false)
+        map.moveTab(a2, to: .after(a.id), now: t0)
         map.openRoot(url: URL(string: "https://b.com")!, now: t0)
         map.close(a.id, now: t0)
+        map.close(a2, now: t0)
         let found = map.layout(matching: "slack").archived.flatMap { $0.tabs.map(\.id) }
         XCTAssertEqual(found, [a.id])
     }

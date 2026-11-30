@@ -160,8 +160,10 @@ final class MapSelection: ObservableObject {
         switch event.type {
         case .leftMouseDown:
             press = nil
+            if AIPanel.shared.claims(event) { return event }  // the AI panel floats over the map
             guard event.clickCount == 1, viewport.contains(point), !barFrame.contains(point),
-                  RowControls.shared.renaming == nil else { return event }
+                  RowControls.shared.renaming == nil,
+                  !InlineNewTab.shared.contains(point) else { return event }
             let flags = event.modifierFlags.intersection([.command, .shift])
             if let id = card(at: point) {
                 // A plain click opens the card and a plain drag picks it up, as before.
@@ -298,7 +300,7 @@ final class MapSelection: ObservableObject {
             clear()
             return true
         }
-        if event.keyCode == 13, flags == .command { // ⌘W
+        if Shortcuts.shared.matches(.closeCardInMap, event) { // ⌘W, as for one card
             BrowserStore.shared.closeTabs(ordered)
             return true
         }
@@ -352,9 +354,9 @@ extension BrowserStore {
         for id in ids where map.tab(id)?.isClosed == false { closeTab(id) }
     }
 
-    /// Unloads the pages, except the one on screen and anything playing.
+    /// Unloads the pages, except the one on screen and anything busy.
     func sleepTabs(_ ids: [TabID]) {
-        for id in ids where isLoaded(id) && id != map.activeTabID { sleepUnlessPlaying(id) }
+        for id in ids where isLoaded(id) && id != map.activeTabID { sleepIfIdle(id) }
     }
 
     /// Pins them all, or unpins them all when every one is already pinned.

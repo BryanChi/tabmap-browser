@@ -33,7 +33,7 @@ final class AgentTools {
         var front: Bool { placement == .front }
     }
 
-    private enum Ref {
+    enum Ref {
         case dom(Int)
         case ax(Int)
     }
@@ -45,7 +45,7 @@ final class AgentTools {
     /// Claude's pointer in background tabs (window coordinates of their off-screen window).
     private var pointers: [TabID: NSPoint] = [:]
     /// The tab Claude works in when a tool doesn't name one: the last one it opened or switched to.
-    private var currentTab: TabID?
+    var currentTab: TabID?
     private var eventNumber = 1
 
     // MARK: Entry
@@ -68,38 +68,47 @@ final class AgentTools {
     }
 
     /// Tools that only look run at once; tools that change the map run one at a time; page tools queue per page.
-    private func queueKey(_ name: String, _ args: [String: Any]) -> String? {
+    func queueKey(_ name: String, _ args: [String: Any]) -> String? {
         switch name {
-        case "list_tabs", "list_downloads", "wait_for_user": return nil
+        case "list_tabs", "list_downloads", "wait_for_user", "list_workflows", "delete_workflow", "save_workflow": return nil
         case "open_url", "switch_tab", "close_tab", "name_row", "show_side_by_side": return "map"
+        case "run_workflow", "continue_workflow":
+            guard args["tab"] != nil, let id = try? targetID(args) else { return "map" }
+            return AgentPlacement.queueKey(for: id.uuidString, placement: placement(of: id))
         default:
             guard let id = try? targetID(args) else { return "front" }
             return AgentPlacement.queueKey(for: id.uuidString, placement: placement(of: id))
         }
     }
 
-    private func run(_ name: String, _ args: [String: Any]) async -> Outcome {
+    func run(_ name: String, _ args: [String: Any]) async -> Outcome {
         do {
             // Once the person has stopped Claude, nothing moves, not even the map.
-            if !["wait_for_user", "list_tabs", "list_downloads"].contains(name) { try AgentControl.shared.checkAllowed() }
+            if !["wait_for_user", "list_tabs", "list_downloads", "list_workflows", "delete_workflow", "save_workflow"].contains(name) {
+                try AgentControl.shared.checkAllowed()
+            }
             switch name {
             case "list_tabs": return text(listTabs())
             case "switch_tab": return text(try await switchTab(args))
-            case "open_url": return text(try await openURL(args))
+            case "open_url": return text(try await openURLRecorded(args))
             case "close_tab": return text(try closeTab(args))
             case "name_row": return text(try nameRow(args))
             case "show_side_by_side": return text(try await sideBySide(args))
             case "list_downloads": return text(listDownloads(args))
-            case "go": return text(try await go(args))
             case "read_page": return text(try await readPage(args))
             case "screenshot": return try await screenshot(args)
-            case "click": return text(try await click(args, hoverOnly: false))
-            case "hover": return text(try await click(args, hoverOnly: true))
-            case "type_text": return text(try await typeText(args))
-            case "press_key": return text(try await pressKey(args))
-            case "scroll": return text(try await scroll(args))
-            case "select_option": return text(try await selectOption(args))
-            case "wait_for": return text(try await waitFor(args))
+            case "go", "click", "hover", "type_text", "press_key", "scroll", "select_option", "wait_for":
+                return text(try await performReporting(name, args))
+            case "run_steps": return try await runSteps(args)
+            case "fill_form": return try await fillForm(args)
+            case "record_workflow": return text(try await recordWorkflow(args))
+            case "save_workflow": return text(try saveWorkflow(args))
+            case "list_workflows": return text(listWorkflows())
+            case "delete_workflow": return text(try deleteWorkflow(args))
+            case "run_workflow": return try await runWorkflow(args)
+            case "continue_workflow": return try await continueWorkflow(args)
+            case "find_element": return text(try await findElement(args))
+            case "ask_page": return text(try await askPage(args))
             case "wait_for_user": return text(try await waitForUser(args))
             default: return fail("Unknown tool: \(name)")
             }
@@ -114,37 +123,37 @@ final class AgentTools {
         }
     }
 
-    private func text(_ string: String) -> Outcome {
+    func text(_ string: String) -> Outcome {
         Outcome(content: [["type": "text", "text": string]], isError: false)
     }
 
-    private func fail(_ string: String) -> Outcome {
+    func fail(_ string: String) -> Outcome {
         Outcome(content: [["type": "text", "text": string]], isError: true)
     }
 
     // MARK: Tabs
 
-    private func shortID(_ id: TabID) -> String { String(id.uuidString.prefix(8)).lowercased() }
+    func shortID(_ id: TabID) -> String { String(id.uuidString.prefix(8)).lowercased() }
 
-    private func rowName(_ trail: Trail) -> String {
+    func rowName(_ trail: Trail) -> String {
         if let name = trail.name, !name.isEmpty { return name }
         return trail.openTabs.first?.displayTitle ?? "Untitled row"
     }
 
-    private func isClaudeRow(_ trail: Trail) -> Bool {
+    func isClaudeRow(_ trail: Trail) -> Bool {
         trail.tabs.contains { $0.sourceApp == AgentControl.laneApp }
     }
 
-    private func claudeRows() -> [Trail] {
+    func claudeRows() -> [Trail] {
         BrowserStore.shared.map.trails.filter { $0.hasOpenTabs && isClaudeRow($0) }.sorted { $0.recency > $1.recency }
     }
 
-    private func isClaudeTab(_ id: TabID) -> Bool {
+    func isClaudeTab(_ id: TabID) -> Bool {
         BrowserStore.shared.map.trails.contains { trail in isClaudeRow(trail) && trail.tabs.contains { $0.id == id } }
     }
 
     /// The tab a tool is about: the one named by `tab`, else Claude's current tab, else the one in front.
-    private func targetID(_ args: [String: Any]) throws -> TabID {
+    func targetID(_ args: [String: Any]) throws -> TabID {
         let map = BrowserStore.shared.map
         if let given = (args["tab"] as? String)?.lowercased().trimmingCharacters(in: .whitespaces), !given.isEmpty {
             guard let tab = map.allTabs.first(where: { !$0.isClosed && $0.id.uuidString.lowercased().hasPrefix(given) }) else {
@@ -157,13 +166,13 @@ final class AgentTools {
         throw Failure.message("No page is open. Use open_url first.")
     }
 
-    private func placement(of id: TabID) -> AgentPlacement {
+    func placement(of id: TabID) -> AgentPlacement {
         let store = BrowserStore.shared
         return AgentPlacement.decide(tabIsOnScreen: store.map.onScreen.contains(id), overviewShown: store.overviewShown,
                                      dockAppInFront: AppDock.shared.isFront)
     }
 
-    private func listTabs() -> String {
+    func listTabs() -> String {
         let store = BrowserStore.shared
         let map = store.map
         var lines: [String] = []
@@ -185,7 +194,7 @@ final class AgentTools {
         return lines.joined(separator: "\n")
     }
 
-    private func switchTab(_ args: [String: Any]) async throws -> String {
+    func switchTab(_ args: [String: Any]) async throws -> String {
         guard args["tab"] != nil else { throw Failure.message("Give the tab's id from list_tabs.") }
         let id = try targetID(args)
         let store = BrowserStore.shared
@@ -212,7 +221,7 @@ final class AgentTools {
     // MARK: Pages
 
     /// Gets the tab's page ready: loaded, and either on screen (front) or held off screen (background).
-    private func prepare(_ id: TabID) async throws -> Page {
+    func prepare(_ id: TabID) async throws -> Page {
         let store = BrowserStore.shared
         let wasLoaded = store.isLoaded(id)
         guard store.map.tab(id)?.isClosed == false, let tab = store.pageForAgent(id) else {
@@ -245,7 +254,7 @@ final class AgentTools {
     }
 
     /// Background pages get the size the person's own page has, so layouts match what they'd see.
-    private func stageSize() -> NSSize {
+    func stageSize() -> NSSize {
         let store = BrowserStore.shared
         if let view = store.activeWebTab?.webView, view.window != nil, view.bounds.width > 400, view.bounds.height > 300 {
             return view.bounds.size
@@ -254,20 +263,20 @@ final class AgentTools {
         return NSSize(width: 1280, height: 800)
     }
 
-    private func pageLine(_ view: WKWebView) -> String {
+    func pageLine(_ view: WKWebView) -> String {
         let title = (view.title?.isEmpty == false) ? view.title! : "Untitled"
         return "\(title) — \(view.url?.absoluteString ?? "")"
     }
 
-    private func begin(_ what: String, _ page: Page) throws {
+    func begin(_ what: String, _ page: Page) throws {
         try AgentControl.shared.begin(what, tab: page.id, front: page.front)
     }
 
-    private func note(_ what: String, _ page: Page) {
+    func note(_ what: String, _ page: Page) {
         AgentControl.shared.noteStatus(what, tab: page.id, front: page.front)
     }
 
-    private func openURL(_ args: [String: Any]) async throws -> String {
+    func openURL(_ args: [String: Any]) async throws -> String {
         guard let raw = args["url"] as? String, !raw.isEmpty else { throw Failure.message("Give a url.") }
         let store = BrowserStore.shared
         guard let url = AddressInterpreter.url(from: raw, searchTemplate: store.map.settings.searchTemplate) else {
@@ -309,7 +318,7 @@ final class AgentTools {
         return "Opened\(place): \(pageLine(page.view))" + busyNote(settled)
     }
 
-    private func go(_ args: [String: Any]) async throws -> String {
+    func go(_ args: [String: Any]) async throws -> String {
         let action = (args["action"] as? String ?? "").lowercased()
         let page = try await prepare(try targetID(args))
         let view = page.view
@@ -338,7 +347,7 @@ final class AgentTools {
     /// Waits for the page to load, then for it to settle: no new network requests finishing and no
     /// content changing for `quiet` ms. Returns false when it was still busy at `max` seconds.
     /// (Requests that never finish, like live updates, don't hold it up: only finished ones count.)
-    private func settle(_ page: Page, max: Double, quiet: Int = 500) async -> Bool {
+    func settle(_ page: Page, max: Double, quiet: Int = 500) async -> Bool {
         let start = Date()
         try? await Task.sleep(nanoseconds: 120_000_000)
         while page.view.isLoading && Date().timeIntervalSince(start) < max {
@@ -359,13 +368,13 @@ final class AgentTools {
         return !page.view.isLoading
     }
 
-    private func busyNote(_ settled: Bool) -> String {
+    func busyNote(_ settled: Bool) -> String {
         settled ? "" : " (The page was still loading or changing when this returned; wait_for can wait longer.)"
     }
 
     // MARK: Reading
 
-    private func readPage(_ args: [String: Any]) async throws -> String {
+    func readPage(_ args: [String: Any]) async throws -> String {
         let page = try await prepare(try targetID(args))
         try begin("Reading the page", page)
         let maxChars = min(max(int(args["max_chars"]) ?? 20000, 1000), 100_000)
@@ -403,7 +412,7 @@ final class AgentTools {
             + "\n\nUse the [numbers] with click, type_text, hover, scroll or select_option (pass the same tab)."
     }
 
-    private func screenshot(_ args: [String: Any]) async throws -> Outcome {
+    func screenshot(_ args: [String: Any]) async throws -> Outcome {
         let page = try await prepare(try targetID(args))
         let view = page.view
         try begin("Looking at the page", page)
@@ -438,7 +447,7 @@ final class AgentTools {
 
     // MARK: Pointer
 
-    private struct Target {
+    struct Target {
         var x: Double
         var y: Double
         var viewportWidth: Double
@@ -449,7 +458,7 @@ final class AgentTools {
         var covered: String?
     }
 
-    private func parseRef(_ value: Any?) -> Ref? {
+    func parseRef(_ value: Any?) -> Ref? {
         if let s = value as? String {
             let t = s.trimmingCharacters(in: CharacterSet(charactersIn: "[] ")).lowercased()
             if t.hasPrefix("a"), let n = Int(t.dropFirst()) { return .ax(n) }
@@ -461,7 +470,7 @@ final class AgentTools {
     }
 
     /// Where an element (by ref) or a screenshot position is, scrolled into view with the wheel if needed.
-    private func findTarget(_ args: [String: Any], in page: Page) async throws -> Target {
+    func findTarget(_ args: [String: Any], in page: Page) async throws -> Target {
         let view = page.view
         switch parseRef(args["ref"]) {
         case .dom(let ref)?:
@@ -560,7 +569,7 @@ final class AgentTools {
         return true;
         """
 
-    private func locate(_ ref: Int, in view: WKWebView) async throws -> [String: Any] {
+    func locate(_ ref: Int, in view: WKWebView) async throws -> [String: Any] {
         let result = try await js(Self.locateScript, ["ref": ref], in: view)
         guard let info = result as? [String: Any], info["missing"] == nil else {
             throw Failure.message("Element [\(ref)] is gone from the page. Call read_page again for fresh numbers.")
@@ -568,7 +577,7 @@ final class AgentTools {
         return info
     }
 
-    private func click(_ args: [String: Any], hoverOnly: Bool) async throws -> String {
+    func click(_ args: [String: Any], hoverOnly: Bool) async throws -> String {
         let page = try await prepare(try targetID(args))
         let view = page.view
         try begin(hoverOnly ? "Pointing" : "Clicking", page)
@@ -627,7 +636,7 @@ final class AgentTools {
 
     // MARK: Keyboard
 
-    private func typeText(_ args: [String: Any]) async throws -> String {
+    func typeText(_ args: [String: Any]) async throws -> String {
         guard let text = args["text"] as? String else { throw Failure.message("Give the text to type.") }
         let page = try await prepare(try targetID(args))
         let view = page.view
@@ -676,7 +685,7 @@ final class AgentTools {
         return reply
     }
 
-    private func handOverPassword(_ page: Page) throws -> Never {
+    func handOverPassword(_ page: Page) throws -> Never {
         let host = page.view.url?.host
         let saved = host.map { PasswordStore.shared.candidates(forHost: $0).count } ?? 0
         let reason = saved > 0 ? "Sign-in needs your password (Tabmap has \(saved) saved login\(saved == 1 ? "" : "s") for this site)"
@@ -686,7 +695,7 @@ final class AgentTools {
         throw AgentControl.Refusal.needsYou("this is a password field, and Claude never types passwords. The user has been asked to sign in\(page.front ? "" : " (the tab is in the background; the notification and the pill's Show button bring it up)")\(hint)")
     }
 
-    private func pressKey(_ args: [String: Any]) async throws -> String {
+    func pressKey(_ args: [String: Any]) async throws -> String {
         guard let spec = args["key"] as? String, let parsed = AgentKey.parse(spec) else {
             throw Failure.message("Unknown key. Use names like Enter, Tab, Escape, Backspace, ArrowDown, PageDown, or combos like cmd+a.")
         }
@@ -700,7 +709,7 @@ final class AgentTools {
         return "Pressed \(spec)." + (view.url != before ? " The page is now: \(pageLine(view))" : "") + busyNote(settled)
     }
 
-    private func selectOption(_ args: [String: Any]) async throws -> String {
+    func selectOption(_ args: [String: Any]) async throws -> String {
         guard let ref = int(args["ref"]), let option = args["option"] as? String else {
             throw Failure.message("Give the drop-down's ref (a plain number from read_page with mode dom) and the option to pick.")
         }
@@ -724,7 +733,7 @@ final class AgentTools {
 
     // MARK: Scrolling
 
-    private func scroll(_ args: [String: Any]) async throws -> String {
+    func scroll(_ args: [String: Any]) async throws -> String {
         let page = try await prepare(try targetID(args))
         let view = page.view
         let direction = (args["direction"] as? String ?? "down").lowercased()
@@ -764,7 +773,7 @@ final class AgentTools {
 
     // MARK: Waiting
 
-    private func waitFor(_ args: [String: Any]) async throws -> String {
+    func waitFor(_ args: [String: Any]) async throws -> String {
         let page = try await prepare(try targetID(args))
         let view = page.view
         let wanted = (args["text"] as? String).flatMap { $0.isEmpty ? nil : $0 }
@@ -798,7 +807,7 @@ final class AgentTools {
         return "“\(gone!)” was still there after \(Int(timeout)) seconds. Page: \(pageLine(view))"
     }
 
-    private func waitForUser(_ args: [String: Any]) async throws -> String {
+    func waitForUser(_ args: [String: Any]) async throws -> String {
         let control = AgentControl.shared
         if control.phase == .stopped { throw AgentControl.Refusal.stopped }
         guard control.isWaitingForPerson else { return "Nothing is waiting on the user. Carry on." }
@@ -827,7 +836,7 @@ final class AgentTools {
 
     // MARK: The map, rows and downloads
 
-    private func closeTab(_ args: [String: Any]) throws -> String {
+    func closeTab(_ args: [String: Any]) throws -> String {
         guard args["tab"] != nil else { throw Failure.message("Give the tab's id from list_tabs.") }
         let id = try targetID(args)
         guard isClaudeTab(id) else {
@@ -841,7 +850,7 @@ final class AgentTools {
         return "Closed \(title). It can be reopened from the map like any closed tab."
     }
 
-    private func nameRow(_ args: [String: Any]) throws -> String {
+    func nameRow(_ args: [String: Any]) throws -> String {
         guard let name = args["name"] as? String else { throw Failure.message("Give the row's new name.") }
         let id = try targetID(args)
         let store = BrowserStore.shared
@@ -853,7 +862,7 @@ final class AgentTools {
         return name.trimmingCharacters(in: .whitespaces).isEmpty ? "The row is named automatically again." : "Named the row “\(name)”."
     }
 
-    private func sideBySide(_ args: [String: Any]) async throws -> String {
+    func sideBySide(_ args: [String: Any]) async throws -> String {
         let first = try targetID(args)
         let second = try targetID(["tab": args["other_tab"] as? String ?? ""])
         let store = BrowserStore.shared
@@ -868,7 +877,7 @@ final class AgentTools {
         return "Showing \(shortID(first)) and \(shortID(second)) side by side. Both are on screen now; pass `tab` to act in either."
     }
 
-    private func listDownloads(_ args: [String: Any]) -> String {
+    func listDownloads(_ args: [String: Any]) -> String {
         let downloads = DownloadStore.shared
         let limit = min(max(int(args["limit"]) ?? 10, 1), 50)
         let records = downloads.ledger.records.sorted { $0.startedAt > $1.startedAt }.prefix(limit)
@@ -894,7 +903,7 @@ final class AgentTools {
     // MARK: After each action
 
     /// Stops and hands the page to the person when it asks whether they're human.
-    private func afterAction(_ page: Page) async throws {
+    func afterAction(_ page: Page) async throws {
         if let kind = try await detectHumanCheck(page.view) {
             let reason = "Human check (\(kind))"
             AgentControl.shared.handOver(reason, tab: page.id, site: page.view.url?.host, clearsItself: true)
@@ -903,7 +912,7 @@ final class AgentTools {
         try AgentControl.shared.checkAllowed()
     }
 
-    private func detectHumanCheck(_ view: WKWebView) async throws -> String? {
+    func detectHumanCheck(_ view: WKWebView) async throws -> String? {
         guard let raw = try? await js("return humanSignals();", in: view) as? [String: Any] else { return nil }
         let frames = raw["frames"] as? [String] ?? []
         let markers = raw["markers"] as? [String] ?? []
@@ -916,7 +925,7 @@ final class AgentTools {
 
     // MARK: Input events
 
-    private func windowPoint(cssX: Double, cssY: Double, viewportWidth: Double, viewportHeight: Double,
+    func windowPoint(cssX: Double, cssY: Double, viewportWidth: Double, viewportHeight: Double,
                              in view: WKWebView) -> NSPoint {
         let scale = Double(view.bounds.width) / max(1, viewportWidth)
         // Anything above the page's top edge inside the web view (an inset under the window's title bar).
@@ -927,7 +936,7 @@ final class AgentTools {
         return view.convert(local, to: nil)
     }
 
-    private func viewportSize(_ view: WKWebView) async throws -> (width: Double, height: Double) {
+    func viewportSize(_ view: WKWebView) async throws -> (width: Double, height: Double) {
         let size = try await js("return [innerWidth, innerHeight];", in: view) as? [Double] ?? []
         guard size.count == 2, size[0] > 0 else {
             return (Double(view.bounds.width), Double(view.bounds.height))
@@ -935,7 +944,7 @@ final class AgentTools {
         return (size[0], size[1])
     }
 
-    private func mouse(_ type: NSEvent.EventType, at point: NSPoint, in view: WKWebView, clicks: Int = 1) {
+    func mouse(_ type: NSEvent.EventType, at point: NSPoint, in view: WKWebView, clicks: Int = 1) {
         guard let window = view.window else { return }
         eventNumber += 1
         guard let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
@@ -954,7 +963,7 @@ final class AgentTools {
 
     /// Glides Claude's pointer to `target` (window coordinates) along a gentle curve. On screen, the
     /// person sees it move; in a background tab only the page does.
-    private func movePointer(to target: NSPoint, in page: Page) async throws {
+    func movePointer(to target: NSPoint, in page: Page) async throws {
         let control = AgentControl.shared
         let view = page.view
         let middle = view.convert(NSPoint(x: view.bounds.midX, y: view.bounds.midY), to: nil)
@@ -969,7 +978,7 @@ final class AgentTools {
         }
     }
 
-    private func press(at point: NSPoint, in view: WKWebView, double: Bool) async throws {
+    func press(at point: NSPoint, in view: WKWebView, double: Bool) async throws {
         try await sleep(ms: 70)
         if view.window?.firstResponder !== view { view.window?.makeFirstResponder(view) }
         let clicks = double ? 2 : 1
@@ -981,7 +990,7 @@ final class AgentTools {
         }
     }
 
-    private func key(_ key: AgentKey, in view: WKWebView) async throws {
+    func key(_ key: AgentKey, in view: WKWebView) async throws {
         guard let window = view.window else { return }
         if (window.firstResponder as? NSView)?.isDescendant(of: view) != true { window.makeFirstResponder(view) }
         var flags: NSEvent.ModifierFlags = []
@@ -1014,7 +1023,7 @@ final class AgentTools {
     }
 
     /// Wheel events, in steps, like a mouse wheel or a trackpad flick. Positive `dy` scrolls down.
-    private func wheel(dx: Double, dy: Double, at point: NSPoint, in view: WKWebView) async throws {
+    func wheel(dx: Double, dy: Double, at point: NSPoint, in view: WKWebView) async throws {
         let total = max(abs(dx), abs(dy))
         guard total >= 1 else { return }
         let steps = max(1, min(40, Int(total / 40)))
@@ -1033,12 +1042,12 @@ final class AgentTools {
 
     // MARK: Helpers
 
-    private func sleep(ms: Int) async throws {
+    func sleep(ms: Int) async throws {
         try await Task.sleep(nanoseconds: UInt64(ms) * 1_000_000)
         try AgentControl.shared.checkAllowed()
     }
 
-    private func js(_ body: String, _ arguments: [String: Any] = [:], in view: WKWebView) async throws -> Any? {
+    func js(_ body: String, _ arguments: [String: Any] = [:], in view: WKWebView) async throws -> Any? {
         do {
             return try await view.callAsyncJavaScript(Self.prelude + body, arguments: ["args": arguments],
                                                       in: nil, contentWorld: world)
@@ -1047,14 +1056,14 @@ final class AgentTools {
         }
     }
 
-    private func int(_ value: Any?) -> Int? {
+    func int(_ value: Any?) -> Int? {
         if let i = value as? Int { return i }
         if let d = value as? Double { return Int(d) }
         if let s = value as? String { return Int(s.trimmingCharacters(in: CharacterSet(charactersIn: "[] "))) }
         return nil
     }
 
-    private func double(_ value: Any?) -> Double? {
+    func double(_ value: Any?) -> Double? {
         if let d = value as? Double { return d }
         if let i = value as? Int { return Double(i) }
         if let n = value as? NSNumber { return n.doubleValue }
@@ -1064,23 +1073,25 @@ final class AgentTools {
 
     // MARK: Tool list
 
-    private static let tabParam: [String: Any] = [
+    static let tabParam: [String: Any] = [
         "type": "string",
         "description": "Which tab (its id from list_tabs or open_url). It can be in the background: you can work in several tabs at once while the user uses others. Default: your current tab.",
     ]
-    private static let refParam: [String: Any] = [
+    static let refParam: [String: Any] = [
         "type": ["integer", "string"],
         "description": "An element's number from read_page: 12 for [12], or \"a12\" for [a12].",
     ]
 
-    private static func pageTool(_ name: String, _ description: String, _ properties: [String: Any],
+    static func pageTool(_ name: String, _ description: String, _ properties: [String: Any],
                                  required: [String] = []) -> [String: Any] {
         var all = properties
         all["tab"] = tabParam
         return tool(name, description, all, required: required)
     }
 
-    static let definitions: [[String: Any]] = [
+    static var definitions: [[String: Any]] { withChangeReports(baseDefinitions) + workflowDefinitions }
+
+    static let baseDefinitions: [[String: Any]] = [
         tool("list_tabs", "List the open tabs in Tabmap's map, row by row, with ids. Marks the tab in front, split view, your current tab and tabs you are working in out of sight.", [:]),
         tool("open_url", "Open an address (or search words) and wait until the page has loaded and settled. By default it opens in a new tab in your own row and brings it to the front. With background true, the tab opens out of sight so the user can keep using Tabmap, and you work in it by passing its id as `tab`; open several to work in parallel.",
              ["url": ["type": "string", "description": "An address, or words to search for."],
@@ -1128,7 +1139,7 @@ final class AgentTools {
              ["seconds": ["type": "number", "description": "Give up after this long. Default 300."]]),
     ]
 
-    private static func tool(_ name: String, _ description: String, _ properties: [String: Any],
+    static func tool(_ name: String, _ description: String, _ properties: [String: Any],
                              required: [String] = []) -> [String: Any] {
         var schema: [String: Any] = ["type": "object", "properties": properties]
         if !required.isEmpty { schema["required"] = required }
@@ -1253,7 +1264,12 @@ final class AgentTools {
       const vis = function (el) { try { return shown(el); } catch (e) { return false; } };
       document.querySelectorAll('iframe').forEach(function (f) { if (vis(f)) frames.push(f.src || ''); });
       document.querySelectorAll('[id*="captcha" i],[class*="captcha" i],[class*="turnstile" i],#challenge-form,[id*="cf-challenge" i]').forEach(function (e) {
-        if (vis(e)) markers.push((e.id || '') + ' ' + (typeof e.className === 'string' ? e.className : ''));
+        if (!vis(e)) return;
+        // reCAPTCHA v3's corner badge is always on show but never asks anything.
+        if (e.closest('.grecaptcha-badge')) return;
+        const fs = e.querySelectorAll('iframe');
+        if (fs.length && Array.from(fs).every(function (f) { return /size=invisible/.test(f.src || ''); })) return;
+        markers.push((e.id || '') + ' ' + (typeof e.className === 'string' ? e.className : ''));
       });
       return { title: document.title, url: location.href, frames: frames.slice(0, 40), markers: markers.slice(0, 20) };
     }

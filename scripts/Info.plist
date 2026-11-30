@@ -18,6 +18,8 @@
     <string>1</string>
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
+    <key>NSContactsUsageDescription</key>
+    <string>Tabmap fills address forms with the details on your own card in Contacts. It never changes your contacts.</string>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSPrincipalClass</key>
@@ -38,6 +40,15 @@
             </array>
         </dict>
     </array>
+    <key>NSUserActivityTypes</key>
+    <array>
+        <string>NSUserActivityTypeBrowsingWeb</string>
+    </array>
+    <key>NSAppTransportSecurity</key>
+    <dict>
+        <key>NSAllowsArbitraryLoadsInWebContent</key>
+        <true/>
+    </dict>
     <key>CFBundleDocumentTypes</key>
     <array>
         <dict>
@@ -53,14 +64,6 @@
                 <string>public.xhtml</string>
             </array>
         </dict>
-    </array>
-    <key>NSAppTransportSecurity</key>
-    <dict>
-        <key>NSAllowsArbitraryLoadsInWebContent</key>
-        <true/>
-    </dict>
-    <key>CFBundleDocumentTypes</key>
-    <array>
         <dict>
             <key>CFBundleTypeName</key>
             <string>Downloaded file</string>
@@ -74,5 +77,13 @@
             </array>
         </dict>
     </array>
+    <key>NSCameraUsageDescription</key>
+    <string>Websites you allow can use the camera.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Websites you allow can use the microphone.</string>
+    <key>NSLocationUsageDescription</key>
+    <string>Websites you allow can use your location.</string>
+    <key>NSLocationWhenInUseUsageDescription</key>
+    <string>Websites you allow can use your location.</string>
 </dict>
 </plist>

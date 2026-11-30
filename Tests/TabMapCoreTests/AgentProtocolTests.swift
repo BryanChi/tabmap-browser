@@ -78,6 +78,10 @@ final class AgentProtocolTests: XCTestCase {
         XCTAssertEqual(HumanCheck.detect(signals(frames: ["https://www.google.com/recaptcha/api2/anchor?k=x&size=normal"])), "reCAPTCHA")
         XCTAssertEqual(HumanCheck.detect(signals(frames: ["https://newassets.hcaptcha.com/captcha/v1/x"])), "hCaptcha")
         XCTAssertEqual(HumanCheck.detect(signals(markers: ["cf-turnstile"])), "Cloudflare check")
+        // The reCAPTCHA v3 badge (dailyplaylists.com and many others) is not a check.
+        XCTAssertNil(HumanCheck.detect(signals(frames: ["https://www.google.com/recaptcha/api2/anchor?k=x&size=invisible"],
+                                               markers: [" grecaptcha-badge"])))
+        XCTAssertEqual(HumanCheck.detect(signals(markers: [" grecaptcha-badge", " g-recaptcha"])), "reCAPTCHA")
         XCTAssertEqual(HumanCheck.detect(signals(url: "https://www.google.com/sorry/index?continue=x")), "Google robot check")
     }
 

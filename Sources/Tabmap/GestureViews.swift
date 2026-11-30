@@ -25,10 +25,15 @@ extension View {
 struct OverviewLayer: View {
     @EnvironmentObject private var store: BrowserStore
     @ObservedObject private var zoom = GestureNavigator.shared.zoom
+    @ObservedObject private var switcher = HoldSwitcher.shared
 
     var body: some View {
         ZStack {
-            if store.overviewShown || zoom.interactive {
+            if switcher.shown {
+                // Holding ⌥ (HoldSwitcher.swift): the page shrinks onto its card in the flying map.
+                HoldSwitcherView()
+                    .opacity(zoom.interactive ? min(1, Double(zoom.progress) * 2.4) : 1)
+            } else if store.overviewShown || zoom.interactive {
                 MapOverview()
                     .opacity(zoom.interactive ? min(1, Double(zoom.progress) * 2.4) : 1)
                     .allowsHitTesting(store.overviewShown && !zoom.interactive)
@@ -40,7 +45,7 @@ struct OverviewLayer: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         // Fully shown, the overview is on top and takes the clicks. During a zoom it is underneath,
         // so the shrinking page is seen in front of it.
-        .zIndex(store.overviewShown && !zoom.interactive ? 2 : 0)
+        .zIndex((store.overviewShown || switcher.shown) && !zoom.interactive ? 2 : 0)
     }
 }
 

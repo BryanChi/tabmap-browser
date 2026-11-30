@@ -241,6 +241,8 @@ public enum HumanCheck {
         ("h-captcha", "hCaptcha"), ("px-captcha", "PerimeterX check"), ("captcha", "CAPTCHA"),
     ]
 
+    static let ignoredMarkers = ["grecaptcha-badge", "grecaptcha-logo"]
+
     /// What kind of human check the page shows, or nil if none.
     public static func detect(_ signals: PageSignals) -> String? {
         let title = signals.title.lowercased()
@@ -258,6 +260,8 @@ public enum HumanCheck {
             }
         }
         for marker in signals.markers.map({ $0.lowercased() }) {
+            // reCAPTCHA v3's badge sits in a corner on many sites without asking anything.
+            if ignoredMarkers.contains(where: { marker.contains($0) }) { continue }
             for (hint, name) in markerHints where marker.contains(hint) { return name }
         }
         return nil

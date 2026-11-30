@@ -6,7 +6,7 @@ import TabMapCore
 ///
 /// WebKit's own back/forward list stays in charge of Back and Forward. This watches it, and
 /// records every page in a tree that never drops a branch. It is saved beside the map in
-/// ~/Library/Application Support/Tabmap/history.json.
+/// the profile folder's history.json.
 @MainActor
 final class HistoryStore: ObservableObject {
     static let shared = HistoryStore()
@@ -32,8 +32,7 @@ final class HistoryStore: ObservableObject {
 
     private init() {
         let fm = FileManager.default
-        let base = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first ?? fm.temporaryDirectory
-        let root = base.appendingPathComponent("Tabmap", isDirectory: true)
+        let root = ProfileContext.current.dataDirectory  // the profile folder
         try? fm.createDirectory(at: root, withIntermediateDirectories: true)
         fileURL = root.appendingPathComponent("history.json")
         if let data = try? Data(contentsOf: fileURL),

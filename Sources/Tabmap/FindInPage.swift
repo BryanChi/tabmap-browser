@@ -55,15 +55,16 @@ final class FindController: ObservableObject {
         let store = BrowserStore.shared
         guard !store.overviewShown, !BookmarkStore.shared.boardShown, let webView = pageView, event.window === webView.window else { return false }
         let flags = event.modifierFlags.intersection([.command, .shift, .option, .control])
-        let key = event.charactersIgnoringModifiers?.lowercased()
 
-        if flags == [.command], key == "f" {
+        let shortcuts = Shortcuts.shared
+        if shortcuts.matches(.find, event) {
             open()
             return true
         }
-        if flags == [.command] || flags == [.command, .shift], key == "g", !query.isEmpty {
+        let next = shortcuts.matches(.findNext, event)
+        if next || shortcuts.matches(.findPrevious, event), !query.isEmpty {
             if !shown { open() }
-            step(forward: !flags.contains(.shift))
+            step(forward: next)
             return true
         }
         if shown, flags.isEmpty, event.keyCode == 53, !store.addressEditing { // escape

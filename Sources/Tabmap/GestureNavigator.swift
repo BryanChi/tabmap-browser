@@ -213,6 +213,8 @@ final class GestureNavigator {
         var spring: SpringValue
         var commit: TabID?
         var side: CGFloat
+        /// A page that was just opened and is already current in the map: only the stage catches up.
+        var arrival = false
     }
     private var settle: Settle?
 
@@ -234,7 +236,9 @@ final class GestureNavigator {
     // MARK: Scroll events
 
     func handleScroll(_ event: NSEvent) -> NSEvent? {
+        if HoldSwitcher.shared.owns(event) { return nil }
         if BookmarkStore.shared.boardShown { return event }
+        if AIPanel.shared.claims(event) { return event }  // scrolling the AI panel
         // The app dock claims swipes that start at the bottom edge; map swipes are off while an app is in front.
         if AppDock.shared.handleScroll(event) { return nil }
         if AppDock.shared.isFront { return event }
@@ -468,8 +472,9 @@ final class GestureNavigator {
     }
 
     private func startSettle(_ stage: PageStageView, from: CGFloat, velocity: CGFloat, to: CGFloat,
-                             commit: TabID?, side: CGFloat) {
-        settle = Settle(spring: SpringValue(value: from, velocity: velocity, target: to), commit: commit, side: side)
+                             commit: TabID?, side: CGFloat, arrival: Bool = false) {
+        settle = Settle(spring: SpringValue(value: from, velocity: velocity, target: to), commit: commit,
+                        side: side, arrival: arrival)
         startTicker { [weak self] dt in
             guard let self, var settle = self.settle, let stage = self.stage else {
                 self?.finishSwipeNow()
@@ -502,7 +507,10 @@ final class GestureNavigator {
         stopTicker()
         guard let stage else { return }
         stage.finishSwipe(commit: settle.commit != nil)
-        if let target = settle.commit {
+        if settle.arrival {
+            hud.current = settle.commit
+            hud.target = nil
+        } else if let target = settle.commit {
             hud.current = target
             hud.target = nil
             store.activate(target, commit: false)
@@ -543,8 +551,33 @@ final class GestureNavigator {
         }
     }
 
+    /// Slides a page that was just opened onto the stage from where it sits in the map: a new row
+    /// (⌘T) comes down from the top, a new tab in the row (⌘⇧-click) comes in from the right.
+    /// Call it right after the store made the new tab current; without it the page just appears.
+    func animateArrival(from direction: MapDirection) {
+        guard let stage, stage.window != nil, !stage.isHidden, !store.overviewShown,
+              !zoom.interactive, scrollState != .engaged, pinch == nil, settle == nil,
+              let target = store.map.activeTabID,
+              let shown = stage.current, shown != PageKey(store.map.screenID(of: target)),
+              // The old page must still be there to slide away from (⌘T on a blank tab drops it).
+              shown.tabID.map({ store.map.tab($0) != nil && store.map.tab($0)?.isClosed == false }) ?? true
+        else { return }
+        let horizontal = direction == .left || direction == .right
+        // Arriving from the right or below, the content moves left or up: negative travel.
+        let sign = (direction == .right || direction == .down) ? -1 : 1
+        beginSwipe(stage, horizontal: horizontal)
+        neighborNegative = sign < 0 ? target : nil
+        neighborPositive = sign > 0 ? target : nil
+        hud.current = shown.tabID
+        prepare(stage, sign: sign)
+        let end = CGFloat(sign) * (axisLength(stage) + PageStageView.gap)
+        startSettle(stage, from: 0, velocity: CGFloat(sign) * 1400, to: end, commit: target,
+                    side: sign < 0 ? 1 : -1, arrival: true)
+    }
+
     /// Three-finger swipe, when the system is set to send it. It arrives already finished.
     func handleSwipe(_ event: NSEvent) -> NSEvent? {
+        if HoldSwitcher.shared.owns(event) { return nil }
         if BookmarkStore.shared.boardShown { return event }
         if AppDock.shared.isFront { return event }
         guard let window = store.window, event.window === window, !store.overviewShown else { return event }
@@ -581,7 +614,11 @@ final class GestureNavigator {
     // MARK: Pinch
 
     private enum Pinch {
-        /// Started on a page that is not zoomed in.
+        /// Just started on a page at normal size. Its events are held back until the direction is clear.
+        case deciding(WKWebView?, [NSEvent])
+        /// Spreading on a page: WebKit zooms the page itself, around the fingers, keeping its scroll position.
+        case passthrough
+        /// Pinching in on a page: it shrinks onto its card in the map.
         case page(WKWebView?)
         /// Started in the overview: spreading opens this tab.
         case overview(TabID?)
@@ -597,6 +634,7 @@ final class GestureNavigator {
     private var settingOverviewFlag = false
 
     func handleMagnify(_ event: NSEvent) -> NSEvent? {
+        if HoldSwitcher.shared.owns(event) { return nil }
         if BookmarkStore.shared.boardShown { return event }
         // A pinch on a link peek belongs to the app dock; the map zoom is off while an app is in front.
         if AppDock.shared.handleMagnify(event) { return nil }
@@ -626,41 +664,57 @@ final class GestureNavigator {
             let webView = stage.currentShowsWeb ? store.activeWebTab?.webView : nil
             // A page that is zoomed in keeps its pinch.
             if let webView, webView.magnification > 1.001 { return event }
-            pinch = .page(webView)
+            pinch = .deciding(webView, [event])
             zoomTab = store.map.activeTabID
             return nil
         }
 
-        guard let pinch else { return event }
+        guard var pinch else { return event }
+        let finished = event.phase.contains(.ended) || event.phase.contains(.cancelled)
+        if case .passthrough = pinch {
+            if finished { self.pinch = nil }
+            return event
+        }
         pinchTotal += event.magnification
 
-        switch pinch {
-        case .page(let webView):
-            if pinchTotal > 0 {
-                // Spreading: zoom the page itself, as the web view would have.
-                if zoom.interactive { setZoom(0) }
+        if case .deciding(let webView, var held) = pinch {
+            held.append(event)
+            if pinchTotal > 0.01 || (finished && pinchTotal >= 0) {
+                // Spreading: the whole gesture goes to the page, from its first event, so WebKit
+                // zooms around the fingers and keeps the scroll position. Never drive the web view's
+                // magnification ourselves: setMagnification(_:centeredAt:) jumps to the top left.
+                self.pinch = finished ? nil : .passthrough
                 if let webView {
-                    let point = webView.convert(event.locationInWindow, from: nil)
-                    webView.setMagnification(min(1 + pinchTotal, 3), centeredAt: point)
+                    for earlier in held.dropLast() { webView.magnify(with: earlier) }
                 }
-            } else {
-                if let webView, webView.magnification != 1 {
-                    webView.setMagnification(1, centeredAt: .zero)
-                }
-                if !zoom.interactive {
-                    store.prepareOverview()
-                    stage.busy = true
-                    zoom.interactive = true
-                }
-                setZoom(min(1, -pinchTotal / 0.55))
+                return event
             }
+            guard pinchTotal < -0.01 else {
+                self.pinch = finished ? nil : .deciding(webView, held)
+                return nil
+            }
+            pinch = .page(webView)
+            self.pinch = pinch
+        }
+
+        switch pinch {
+        case .page:
+            // Committed to the map zoom: spreading back past the start just returns to the page.
+            if !zoom.interactive {
+                store.prepareOverview()
+                stage.busy = true
+                zoom.interactive = true
+            }
+            setZoom(max(0, min(1, -pinchTotal / 0.55)))
+        case .deciding, .passthrough:
+            break
         case .overview:
             setZoom(max(0, min(1, 1 - pinchTotal / 0.7)))
         }
         pinchSamples.append((event.timestamp, zoom.progress))
         if pinchSamples.count > 12 { pinchSamples.removeFirst(pinchSamples.count - 12) }
 
-        if event.phase.contains(.ended) || event.phase.contains(.cancelled) {
+        if finished {
             endPinch(pinch, at: event.timestamp)
         }
         return nil
@@ -677,6 +731,8 @@ final class GestureNavigator {
         let speed = pinchSpeed(at: time)
         let p = zoom.progress
         switch pinch {
+        case .deciding, .passthrough:
+            return
         case .page:
             guard zoom.interactive else { return } // it was a zoom into the page
             let open = (p > 0.3 && speed > -1.0) || (speed > 1.2 && p > 0.06)
@@ -731,6 +787,10 @@ final class GestureNavigator {
             guard let self else { return }
             self.restZoom(overview: target >= 0.5)
             then?()
+            if target < 0.5, let landed = self.switcherLanded {
+                self.switcherLanded = nil
+                landed()
+            }
         }
         startTicker { [weak self] dt in
             guard let self, var spring = self.zoomSpring else { return }
@@ -756,7 +816,9 @@ final class GestureNavigator {
 
     /// The resting state at either end of the zoom.
     private func restZoom(overview: Bool) {
-        if store.overviewShown != overview { setOverviewFlag(overview) }
+        // The hold-⌥ switcher zooms the page in and out of its own map, not the overview.
+        if !switcherZooming, store.overviewShown != overview { setOverviewFlag(overview) }
+        if !overview { switcherZooming = false }
         zoom.progress = overview ? 1 : 0
         zoom.interactive = false
         guard let stage else { return }
@@ -822,6 +884,69 @@ final class GestureNavigator {
         restZoom(overview: shown)
     }
 
+    // MARK: Hold-⌥ switcher (HoldSwitcher.swift)
+
+    /// The page is zooming for the switcher, so resting at either end leaves `overviewShown` alone.
+    private var switcherZooming = false
+    /// The switcher's zooms are snappier than a pinch settling.
+    private static let switcherStiffness: CGFloat = 900
+    /// Runs once the page has grown back to fill the window after a switcher landing.
+    private var switcherLanded: (() -> Void)?
+
+    /// Shrinks the current page onto `tab`'s card in the switcher (its rect is in `cardFrames`).
+    /// False when the page can't zoom right now.
+    func switcherZoomOut(tab: TabID?) -> Bool {
+        guard pinch == nil, scrollState != .engaged, settle == nil else { return false }
+        finishZoomNow()
+        guard let stage, stage.window != nil, !store.overviewShown else { return false }
+        switcherZooming = true
+        zoomTab = tab
+        stage.busy = true
+        zoom.interactive = true
+        setZoom(0)
+        settleZoom(to: 1, velocity: 6, stiffness: Self.switcherStiffness)
+        return true
+    }
+
+    /// ⌥ pressed again while the page is still growing back: shrink it onto its card again from
+    /// where it is, dropping the landing. False when there is no switcher zoom running.
+    func switcherTurnBack(tab: TabID?) -> Bool {
+        guard switcherZooming, let spring = zoomSpring, tab == zoomTab, stage != nil else { return false }
+        switcherLanded = nil
+        stage?.busy = true
+        settleZoom(to: 1, velocity: max(spring.velocity, 3), stiffness: Self.switcherStiffness)
+        return true
+    }
+
+    /// Grows `tab`'s page out of its card (rect in `cardFrames`). The caller has already made it current.
+    func switcherZoomIn(tab: TabID?, completion: @escaping () -> Void) {
+        guard let stage, stage.window != nil else {
+            switcherZooming = false
+            completion()
+            return
+        }
+        if zoomSpring != nil, tab == zoomTab {
+            // Let go while the page was still shrinking: turn the same motion around.
+            switcherZooming = true
+            settleZoom(to: 0, velocity: min(zoomSpring?.velocity ?? 0, -3), stiffness: Self.switcherStiffness)
+            switcherLanded = completion
+            return
+        }
+        let from = zoomSpring == nil && !zoom.interactive && stage.isHidden ? 1 : max(zoom.progress, 0.0001)
+        zoomSpring = nil
+        zoomCompletion = nil
+        stopTicker()
+        switcherZooming = true
+        zoomTab = tab
+        stage.busy = false
+        stage.sync()
+        stage.busy = true
+        zoom.interactive = true
+        setZoom(from)
+        settleZoom(to: 0, velocity: -6, stiffness: Self.switcherStiffness)
+        switcherLanded = completion
+    }
+
     // MARK: New tab from a link (NewTabHop.swift)
 
     /// A link that opens a new tab zooms out to the map, shows the new card landing in its row,
@@ -843,7 +968,7 @@ final class GestureNavigator {
         guard newTabHopEnabled, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
               let stage, stage.window != nil, !stage.isHidden, !store.overviewShown,
               !zoom.interactive, scrollState != .engaged, pinch == nil, settle == nil, zoomSpring == nil,
-              !AppDock.shared.isFront,
+              !HoldSwitcher.shared.shown, !AppDock.shared.isFront,
               store.map.activeTabID == parent,
               stage.current == PageKey(store.map.screenID(of: parent))
         else { return false }

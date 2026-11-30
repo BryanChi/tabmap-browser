@@ -9,7 +9,7 @@ import FoundationModels
 // Bookmarks, the app side: saving what is in front, keeping a picture, the text and a copy of each page,
 // filing with the on-device model, the board, the window hot corner, and checking saved pages for changes.
 //
-// On disk, in ~/Library/Application Support/Tabmap/bookmarks:
+// On disk, in the profile's folder (~/Library/Application Support/Tabmap for the first profile), under bookmarks:
 //   library.json   every bookmark
 //   snapshots/     one JPEG per bookmark
 //   text/          the page's own text when it was saved, for search
@@ -87,8 +87,7 @@ final class BookmarkStore: ObservableObject {
 
     private init() {
         let fm = FileManager.default
-        let base = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first ?? fm.temporaryDirectory
-        root = base.appendingPathComponent("Tabmap/bookmarks", isDirectory: true)
+        root = ProfileContext.current.dataDirectory.appendingPathComponent("bookmarks", isDirectory: true)
         libraryURL = root.appendingPathComponent("library.json")
         snapshotsDir = root.appendingPathComponent("snapshots", isDirectory: true)
         textDir = root.appendingPathComponent("text", isDirectory: true)
@@ -247,6 +246,37 @@ final class BookmarkStore: ObservableObject {
                                              pageTitles: pages.map(\.title)))
     }
 
+    /// Bookmarks brought in from another browser. Pages already saved are skipped. The outermost folder becomes the
+    /// collection and deeper folders tags; bookmarks outside folders are filed by site and words, not by the model,
+    /// since there can be thousands. No pictures: the board shows them without one.
+    func importBookmarks(_ list: [ImportedBookmark]) -> (added: Int, skipped: Int) {
+        let now = Date()
+        var added = 0, skipped = 0
+        for item in list {
+            if library.bookmark(forPage: item.url) != nil {
+                skipped += 1
+                continue
+            }
+            let title = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            var b = Bookmark(url: item.url, title: title, now: min(item.addedAt ?? now, now))
+            if item.collection.isEmpty {
+                let filing = BookmarkFiling.file(FilingInput(title: title, url: item.url))
+                b.collection = filing.collection
+                b.tags = filing.tags
+                b.summary = filing.summary
+            } else {
+                b.collection = item.collection
+                b.tags = item.tags
+                b.filedByHand = true
+            }
+            b.filed = true
+            library.add(b)
+            added += 1
+        }
+        if added > 0 { scheduleSave() }
+        return (added, skipped)
+    }
+
     // MARK: Pictures, text and copies
 
     private func capture(_ webView: WKWebView, for id: BookmarkID) {
@@ -329,6 +359,36 @@ final class BookmarkStore: ObservableObject {
 
     func savedCopy(_ id: BookmarkID) -> Data? {
         try? Data(contentsOf: copyURL(id))
+    }
+
+    // MARK: iCloud sync (CloudSync.swift)
+
+    func pictureFile(_ id: BookmarkID) -> URL { snapshotURL(id) }
+    func textFile(_ id: BookmarkID) -> URL { textURL(id) }
+
+    /// The library after merging what other Macs changed. Bookmarks that went away lose their files here.
+    func replaceFromSync(_ merged: BookmarkLibrary, arrived: Set<BookmarkID>) {
+        let kept = Set(merged.bookmarks.map(\.id))
+        for old in library.bookmarks where !kept.contains(old.id) {
+            texts[old.id] = nil
+            images.removeObject(forKey: old.id.uuidString as NSString)
+            snapshotVersions[old.id] = nil
+            for url in [snapshotURL(old.id), textURL(old.id), copyURL(old.id)] { try? FileManager.default.removeItem(at: url) }
+            if editing == old.id { editing = nil }
+            if viewingCopy == old.id { viewingCopy = nil }
+        }
+        library = merged
+        for id in arrived { snapshotVersions[id, default: 0] += 1 }
+        scheduleSave()
+    }
+
+    /// Pictures and saved text that came down from iCloud Drive.
+    func filesArrived(_ ids: Set<BookmarkID>) {
+        for id in ids {
+            images.removeObject(forKey: id.uuidString as NSString)
+            if let text = try? String(contentsOf: textURL(id), encoding: .utf8) { texts[id] = text }
+            snapshotVersions[id, default: 0] += 1
+        }
     }
 
     private func snapshotURL(_ id: BookmarkID) -> URL { snapshotsDir.appendingPathComponent(id.uuidString + ".jpg") }

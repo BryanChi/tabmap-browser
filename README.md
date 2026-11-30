@@ -115,6 +115,31 @@ What macOS does not allow a browser like this (as of macOS 26):
 - **Passkeys** in a WKWebView need Apple's `com.apple.developer.web-browser.public-key-credential` entitlement. The Account Holder of a paid Apple Developer account requests it on a dedicated form; Apple approves it by hand. Without it WebKit refuses every passkey request, so Tabmap tells sites there is no passkey support (most then show their password form) and, when a site asks for a passkey anyway, offers to finish that sign-in in Safari.
 - Once the entitlement is granted, build with `TABMAP_SIGN_IDENTITY="Developer ID Application: …" TABMAP_TEAM_ID=XXXXXXXXXX TABMAP_PROVISIONING_PROFILE=path/to/profile.provisionprofile scripts/make-app.sh`. The app then detects the entitlement, drops the fallback, and WebKit handles passkeys from iCloud Keychain, security keys and phones itself. The bundle ID in `scripts/Info.plist` must match the App ID the entitlement was granted for.
 
+## Importing from another browser
+
+On first launch, if Chrome, Arc, Brave, Edge, Vivaldi or Safari is on the Mac, a card offers to bring in bookmarks and
+history (File > Import from Another Browser, or Settings, shows it again).
+
+- Chromium browsers are read straight from each profile's folder; pick which profiles.
+- Safari's folder is behind Full Disk Access. Either allow it (the card's Allow… button opens the setting) or use
+  Safari's File > Export Browsing Data and choose the .zip with File > Import Exported Files.
+- Bookmarks go to the bookmark board. A bookmark's outermost folder becomes its collection and deeper folders become
+  tags; bookmarks outside folders are filed by site and words. Pages already saved are skipped.
+- History fills `~/Library/Application Support/Tabmap/visits.json`, which also records pages visited in Tabmap. The
+  address bar finishes what you type from it ("gi" becomes "github.com"); Delete drops the suggestion. Settings can
+  forget it.
+- Passwords come only from export files (.csv from Chrome, Safari, the Passwords app, Firefox or most password
+  managers). They are saved to the login keychain as internet passwords, which the autofill reads. Tabmap then offers
+  to move the plain-text file to the Trash. It never decrypts another browser's password store.
+
+## Addresses and cards
+
+- **Fill.** Click into an address or payment form and a pill under the island offers your addresses or cards. Choosing one fills that form in that frame only, and only over https. Fields you already typed in are left alone.
+- **Addresses** come from your own card in Contacts (Settings asks for Contacts access once) plus any you add in Settings > Addresses or save from a form. Tabmap never writes to Contacts. Saved addresses live in `~/Library/Application Support/Tabmap/addresses.json`, readable only by your Mac account.
+- **Cards** live in your login keychain (one "Tabmap Credit Card" item each). Filling asks for Touch ID or your Mac password every time. The security code is never saved or filled: the cursor lands in its field for you to type it.
+- **Save.** After you send a form with a new card or address, the pill offers to save it. Turn this off in Settings.
+- Form rules (which field is which, select matching for states, countries, months and card types) are in `TabMapCore/FormAutofill.swift` with tests.
+
 ## Letting Claude control Tabmap
 
 Turn on **Settings > Let Claude control Tabmap**, then run the command shown there in Terminal to add Tabmap to Claude Code as an MCP server (`claude mcp add --transport http tabmap http://127.0.0.1:47823/mcp --header "Authorization: Bearer <key>"`).
@@ -123,6 +148,9 @@ Turn on **Settings > Let Claude control Tabmap**, then run the command shown the
 - Clicks, typing and scrolling are real mouse, keyboard and wheel events sent to the page, in your normal signed-in session. Pages Claude opens go in its own row, marked with Claude's icon.
 - Claude can work in background tabs, several at once, while you use Tabmap: each is held in an off-screen window that WebKit keeps running as if it were in front, and gets the same real input. Tabs on screen (the page in front, both halves of a split) share one queue; each background tab has its own. A link that opens a new tab from a background tab opens it in the background too.
 - Every action waits for the page to load and settle (no requests finishing and no content changing for half a second) before it returns.
+- Each action also reports what changed on the page (lines that appeared and went, with their element numbers), so Claude seldom needs to read a page again or take a screenshot. `run_steps` and `fill_form` do several actions in one call.
+- Workflows: with `record_workflow` on, Claude does a task once and `save_workflow` keeps it (typed values that change become named inputs). `run_workflow` replays it with new inputs, finding each element again by its role, name and field, and pauses before anything that submits or sends until Claude has asked you. Saved in `agent-workflows.json` in the profile folder.
+- `find_element` and `ask_page` answer small questions about a page with the Mac's on-device model (Apple Intelligence, macOS 26) instead of Claude reading the page.
 - Pages are read from the page's HTML, or, if you allow Tabmap under **Privacy & Security > Accessibility** (Settings has an **Allow…** button), from WebKit's accessibility tree, the way VoiceOver reads them, including frames from other sites.
 - While Claude acts on a page you can see, the page glows, Claude's own pointer moves across it, and a pill at the bottom says what it is doing, with **Stop**. Clicking or typing in that page yourself also stops it. Work in background tabs shows as a count on the pill, and Stop stops every tab.
 - Claude never reads or types passwords. When a site shows a human check (CAPTCHA, Cloudflare and the like), asks for a password, or puts up a dialog, Claude stops, you get a notification, and the pill shows **Done** for when you have dealt with it. Claude does not try to get past human checks.
@@ -133,7 +161,7 @@ Turn on **Settings > Let Claude control Tabmap**, then run the command shown the
 | Keys | Action |
 | --- | --- |
 | `⌘T` | New trail |
-| `⌥⌘T` | New blank tab to the right, in this trail |
+| `⌥T` | New blank tab to the right, in this trail |
 | `⌘L` | Show the island and focus the address field (Esc returns to the page) |
 | `⌘E` | Open or close the full tab map |
 | `⌥⌘←` `⌥⌘→` | Previous or next tab in this trail |

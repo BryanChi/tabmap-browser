@@ -13,6 +13,8 @@ final class BrowserStore: ObservableObject {
     @Published private(set) var loadedIDs: Set<TabID> = []
     /// Bumped per tab whenever its thumbnail changes, so cards redraw.
     @Published private(set) var snapshotVersions: [TabID: Int] = [:]
+    /// Tabs the user muted (TabAudio.swift). Not saved across launches.
+    @Published var mutedTabs: Set<TabID> = []
 
     /// The map sidebar is pinned open beside the page. Otherwise it only floats in from the left edge.
     @Published var sidebarShown = UserDefaults.standard.bool(forKey: "sidebarPinned") {
@@ -36,9 +38,14 @@ final class BrowserStore: ObservableObject {
         didSet {
             updateWindowButtons()
             if overviewShown != oldValue { GestureNavigator.shared.overviewFlagChanged(overviewShown) }
+            if overviewShown != oldValue { TimeSpentTracker.shared.commit() }
         }
     }
     /// The pointer is at the top edge of the window, so the island shows in full.
+    /// 0 to 1: how near the pointer is to the top edge while the island is tucked away (IslandView peeks it out).
+    @Published private(set) var chromeApproach: CGFloat = 0
+    /// The pointer is over the island's spot at the top (the loading pill fades and lets clicks through).
+    @Published private(set) var pointerUnderIsland = false
     @Published var chromeHover = false {
         didSet {
             guard chromeHover != oldValue else { return }
@@ -55,6 +62,7 @@ final class BrowserStore: ObservableObject {
             guard addressEditing != oldValue else { return }
             // Leaving the field without submitting puts the real address back.
             if !addressEditing { syncAddress() }
+            AddressSuggestions.shared.clear()
             updateWindowButtons()
         }
     }
@@ -81,6 +89,10 @@ final class BrowserStore: ObservableObject {
     private var dwellTask: Task<Void, Never>?
     private var saveTask: Task<Void, Never>?
     private var sweepTimer: Timer?
+    /// Limits session restores after a page's web process dies (SessionKeeper.swift).
+    private var crashGuard = CrashRestoreGuard()
+    /// "Tabmap didn't quit normally…", for a few seconds after a launch that follows a crash.
+    @Published private(set) var restoreNotice: String?
     private var monitors: [Any] = []
     private(set) weak var window: NSWindow?
     private var pointerWatch: Task<Void, Never>?
@@ -91,6 +103,9 @@ final class BrowserStore: ObservableObject {
 
     private init() {
         map = persistence.loadMap()
+        // Time Tabmap was not running does not count towards sleeping or closing tabs.
+        SessionKeeper.shared.readLastRun(root: persistence.root)
+        if let alive = SessionKeeper.shared.lastAlive { map.skipDowntime(lastAlive: alive, now: Date()) }
         age()
         if let active = map.activeTabID {
             if map.tab(active)?.isBlank == false { ensureLoaded(active) }
@@ -107,8 +122,40 @@ final class BrowserStore: ObservableObject {
         addMonitor(.magnify) { _, event in GestureNavigator.shared.handleMagnify(event) }
         addMonitor(.scrollWheel) { _, event in GestureNavigator.shared.handleScroll(event) }
         addMonitor(.swipe) { _, event in GestureNavigator.shared.handleSwipe(event) }
+        MapPull.shared.install()
         mergeAdvisor.store = self
         mergeAdvisor.mapChanged()
+        DispatchQueue.main.async { TimeSpentTracker.shared.install() }
+        SessionKeeper.shared.start(store: self)
+        showRestoreNotice()
+        WebNotificationBridge.shared.reveal = { [weak self] webView in self?.reveal(webView) }
+        SiteZoom.installKeys()
+    }
+
+    /// A web notification was clicked: bring the dock app or map tab that owns its page to the front.
+    func reveal(_ webView: WKWebView) {
+        if AppDock.shared.reveal(webView) { return }
+        guard let id = webTabs.first(where: { $0.value.webView === webView })?.key else { return }
+        AppDock.shared.sendToBack()
+        if overviewShown { overviewShown = false }
+        activate(id, commit: true)
+        focusPage()
+    }
+
+    /// Says so after a crash, or after the map file had to come back from a backup.
+    private func showRestoreNotice() {
+        if let date = persistence.recoveredFromBackup {
+            let ago = RelativeDateTimeFormatter().localizedString(for: date, relativeTo: Date())
+            restoreNotice = "The map file was damaged, so Tabmap restored the copy from \(ago)."
+        } else if SessionKeeper.shared.lastRunCrashed {
+            restoreNotice = "Tabmap didn't quit normally. Every row is back as you left it."
+        } else {
+            return
+        }
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 6_000_000_000)
+            self?.restoreNotice = nil
+        }
     }
 
     private func addMonitor(_ mask: NSEvent.EventTypeMask, _ handler: @escaping (BrowserStore, NSEvent) -> NSEvent?) {
@@ -135,12 +182,16 @@ final class BrowserStore: ObservableObject {
         window.isMovableByWindowBackground = false
         updateWindowButtons()
         AppDock.shared.start(window: window)
+        HoldSwitcher.shared.start()
         TabBarChrome.shared.attach(window)
         BookmarkStore.shared.start(window: window)
+        BrowserImporter.shared.offerOnFirstLaunch()
     }
 
     /// The island shows in full: the pointer is at the top, the address is being edited, or there is no page.
     var chromeExpanded: Bool {
+        // Key hints show the address bar's letter under it (KeyHints.swift).
+        if KeyHints.shared.active && !overviewShown { return true }
         if chromeHover || addressEditing || (historyMenuShown && !tabBarShown) { return true }
         // A dock app in front always has a page, whatever the map's own tab is.
         if AppDock.shared.isFront { return false }
@@ -181,10 +232,12 @@ final class BrowserStore: ObservableObject {
         leaveActiveTab()
         let activation = map.openRootDiscardingBlank(now: Date())
         if let discarded = activation { dropPage(discarded, forget: true) }
+        let fromOverview = overviewShown
         overviewShown = false
         syncAddress()
         addressFocusRequest += 1
         scheduleSave()
+        if !fromOverview { GestureNavigator.shared.animateArrival(from: .up) }
     }
 
     /// A blank tab to the right of the current one, in the same row.
@@ -192,10 +245,12 @@ final class BrowserStore: ObservableObject {
         guard let active = map.activeTabID, map.activeTab?.isBlank == false else { newTrail(); return }
         leaveActiveTab()
         if map.openChild(of: active, url: nil, now: Date(), activate: true) != nil {
+            let fromOverview = overviewShown
             overviewShown = false
             syncAddress()
             addressFocusRequest += 1
             scheduleSave()
+            if !fromOverview { GestureNavigator.shared.animateArrival(from: .right) }
         }
     }
 
@@ -212,24 +267,70 @@ final class BrowserStore: ObservableObject {
         addressFocusRequest += 1
     }
 
+    /// ⌥-scroll in the map (MapPull.swift): a blank tab at the end of row `trail` (reusing a blank one
+    /// already there), or with `nil`, in a new row. Its card slides into the map first; a moment later
+    /// the new tab is made current with the address field ready.
+    /// With `url` (typed in the field the empty slot's "+" opens, InlineNewTab.swift) the tab opens on
+    /// that page, and the page gets the keys instead of the address field.
+    /// With `present` false the tab is only added (and loading); the caller shows it (HoldSwitcher.swift).
+    @discardableResult
+    func newTabFromMap(inRow trail: TrailID?, url: URL? = nil, present: Bool = true) -> TabID? {
+        let now = Date()
+        let opened: TabID?
+        if let trail {
+            if let blank = map.openBlank(inTrail: trail) {
+                if let url { map.update(blank, url: url, title: "") }
+                opened = blank
+            } else {
+                opened = map.trail(trail)?.openTabs.last.flatMap { map.openChild(of: $0.id, url: url, now: now, activate: false) }
+            }
+        } else {
+            opened = map.openRoot(url: url, now: now, activate: false)
+        }
+        guard let id = opened else { return nil }
+        if let url {
+            ensureLoaded(id, loadStoredPage: false)?.load(url)
+            map.touch(id, now: now)
+        }
+        scheduleSave()
+        guard present else { return id }
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 320_000_000)
+            guard let self, self.map.tab(id)?.isClosed == false else { return }
+            if self.overviewShown {
+                self.choose(id)
+            } else {
+                AppDock.shared.sendToBack()
+                self.activate(id, commit: true)
+                GestureNavigator.shared.animateArrival(from: trail == nil ? .up : .right)
+            }
+            if url == nil { self.addressFocusRequest += 1 } else { self.focusPage() }
+        }
+        return id
+    }
+
     /// A link opened from `parent` (cmd-click). Lands to the parent's right.
     /// When the page is already in the map: with `activate`, go to it instead; in the background,
     /// skip the copy only if the page is already open in this row.
+    /// Returns true when a new tab was opened.
+    @discardableResult
     /// `hop`: a link clicked on the page; switching zooms out to the map and into the new card.
-    func openChild(of parent: TabID, url: URL, activate: Bool, hop: Bool = false) {
+    func openChild(of parent: TabID, url: URL, activate: Bool, hop: Bool = false) -> Bool {
         if jumpToDuplicates {
             if activate, let existing = map.duplicate(of: url, from: parent) {
                 choose(existing)
-                return
+                return false
             }
-            if !activate, map.duplicate(of: url, from: parent, scope: .openTabsInTrail) != nil { return }
+            if !activate, map.duplicate(of: url, from: parent, scope: .openTabsInTrail) != nil { return false }
         }
-        guard let id = map.openChild(of: parent, url: url, now: Date(), activate: false) else { return }
+        guard let id = map.openChild(of: parent, url: url, now: Date(), activate: false) else { return false }
         ensureLoaded(id)
         if activate, !(hop && GestureNavigator.shared.hopToNewTab(id, from: parent)) {
             self.activate(id, commit: true)
+            GestureNavigator.shared.animateArrival(from: .right)
         }
         scheduleSave()
+        return true
     }
 
     /// A window the page itself asked for (target=_blank, window.open). WebKit needs the web view back.
@@ -254,6 +355,7 @@ final class BrowserStore: ObservableObject {
         guard let url = AddressInterpreter.url(from: addressText, searchTemplate: map.settings.searchTemplate) else { return }
         // Option+Return opens the page even if it is already in the map.
         let copy = NSApp.currentEvent?.modifierFlags.contains(.option) == true
+        if url.host != nil { VisitStore.shared.markTyped(url) }
         open(url, allowDuplicate: copy)
     }
 
@@ -328,6 +430,7 @@ final class BrowserStore: ObservableObject {
         guard map.tab(id) != nil else { return }
         if map.activeTabID != id { leaveActiveTab() }
         let now = Date()
+        TimeSpentTracker.shared.commit(now: now)
         let result = map.activate(id, now: now)
         if let discarded = result.discarded { dropPage(discarded, forget: true) }
         if map.tab(id)?.isBlank == false { ensureLoaded(id) }
@@ -444,6 +547,7 @@ final class BrowserStore: ObservableObject {
 
     /// Esc in the address field: put the real address back and return to the page.
     func cancelAddress() {
+        AddressSuggestions.shared.clear()
         syncAddress()
         focusPage()
     }
@@ -496,27 +600,47 @@ final class BrowserStore: ObservableObject {
 
     private func overviewRows() -> [[TabID]] {
         let layout = mapLayout(matching: overviewQuery)
-        // Only the tabs the rows draw: closed tabs behind a row's "+N" button are skipped.
+        // Only the tabs the rows draw: a live row's closed tabs are in its history, not the map.
+        // A live row whose only search matches are closed tabs draws nothing, so it is skipped too.
         let open = layout.open.map { trail -> [TabID] in
-            let parts = TrailRow.parts(of: trail, archived: false)
-            return (parts.leading + parts.closed).map(\.id)
-        }
+            TrailRow.shownTabs(of: trail, archived: false).map(\.id)
+        }.filter { !$0.isEmpty }
         return open + layout.archived.map { $0.tabs.map(\.id) }
     }
 
     func overviewQueryChanged() {
+        MapHistoryResults.shared.update(query: overviewQuery)
         let rows = overviewRows()
         if let selection = overviewSelection, rows.contains(where: { $0.contains(selection) }) { return }
         overviewSelection = rows.first?.first
     }
 
     private func handleOverviewKey(_ event: NSEvent) -> NSEvent? {
+        // Typing in the field a row's empty-slot "+" opened (InlineNewTab.swift): keys go to it, and
+        // closing a tab with ⌘W does nothing meanwhile.
+        if InlineNewTab.shared.isOpen { return InlineNewTab.shared.swallows(event) ? nil : event }
         guard overviewShown, !BookmarkStore.shared.boardShown else { return event }
         // Typing a row's new name: its field gets the keys.
         if RowControls.shared.renaming != nil { return event }
         // Several tabs picked in the map (MapSelection.swift): esc lets go, ⌘W closes them.
         if MapSelection.shared.handleKey(event) { return nil }
         let command = event.modifierFlags.contains(.command)
+        // Editable in Settings → Shortcuts; checked before the fixed keys below.
+        if Shortcuts.shared.matches(.closeCardInMap, event) {
+            RowControls.shared.closeFromOverview()
+            return nil
+        }
+        if Shortcuts.shared.matches(.closeSelectedInMap, event) {
+            if let selection = overviewSelection, map.tab(selection)?.isClosed == false {
+                let rows = overviewRows()
+                let fallback = GridNav.move(from: selection, .right, in: rows)
+                closeTab(selection)
+                overviewSelection = fallback
+            }
+            return nil
+        }
+        // Moving through and opening the history pages listed under a search (MapHistoryResults.swift).
+        if MapHistoryResults.shared.handleOverviewKey(event, rows: { overviewRows() }) { return nil }
         switch event.keyCode {
         case 53: // escape
             GestureNavigator.shared.closeOverview(showing: map.activeTabID)
@@ -558,7 +682,12 @@ final class BrowserStore: ObservableObject {
     private func handleMouseMoved(_ event: NSEvent) -> NSEvent? {
         guard let window, event.window === window, let content = window.contentView else { return event }
         let point = event.locationInWindow
-        if content.frame.height - point.y <= 5, !tabBarShown, !chromeHover {
+        let fromTop = content.frame.height - point.y
+        let approach = fromTop >= 60 ? 0 : min(1, max(0, (60 - fromTop) / 55))
+        if abs(approach - chromeApproach) > 0.02 || (approach == 0) != (chromeApproach == 0) { chromeApproach = approach }
+        let underIsland = fromTop < 44 && abs(point.x - content.frame.midX) < 170
+        if underIsland != pointerUnderIsland { pointerUnderIsland = underIsland }
+        if fromTop <= 5, !tabBarShown, !chromeHover {
             chromeHover = true
         }
         if point.x <= 3, !sidebarShown, !overviewShown, !sidebarPeek {
@@ -680,13 +809,41 @@ final class BrowserStore: ObservableObject {
     /// Unloads a tab's page. With `forget`, also deletes its thumbnail and session.
     private func dropPage(_ id: TabID, forget: Bool) {
         if let page = webTabs.removeValue(forKey: id) {
+            page.endSiteHooks()
             page.webView.stopLoading()
+            // Silence it now: something may still hold the web view for a moment (a snapshot
+            // in flight, the stage's layer until it is pruned), and a video in picture in
+            // picture would otherwise keep playing in its floating window.
+            MediaActivity.silence(page.webView)
             page.webView.removeFromSuperview()
+            Self.shutDown(page.webView)
         }
+        MediaActivity.shared.pageClosed(id)
         loadedIDs.remove(id)
         if forget {
             persistence.forget(id)
             snapshotVersions[id] = nil
+        }
+    }
+
+    /// Ends a dropped page for good, so nothing of it keeps running in the background even if
+    /// something still holds the web view. Waits a moment first so the closing thumbnail
+    /// (`captureSnapshot`, already under way) can finish. `_close` is WebKit's own "this page is
+    /// gone" (what Safari calls when a tab closes); a blank page is the fallback.
+    private static func shutDown(_ webView: WKWebView) {
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            // A page that went back on screen (the app dock adopting it) is still in use.
+            guard webView.superview == nil else { return }
+            webView.navigationDelegate = nil
+            webView.uiDelegate = nil
+            let close = NSSelectorFromString("_close")
+            if webView.responds(to: close) {
+                webView.perform(close)
+            } else {
+                webView.stopLoading()
+                webView.loadHTMLString("", baseURL: nil)
+            }
         }
     }
 
@@ -716,6 +873,7 @@ final class BrowserStore: ObservableObject {
     /// and unloads pages that have been idle.
     private func age() {
         let now = Date()
+        SessionKeeper.shared.heartbeat()
         map.pruneSplits()
         // The other half of a split is in use for as long as it is on screen.
         for id in map.onScreen where id != map.activeTabID { map.touch(id, now: now) }
@@ -726,29 +884,61 @@ final class BrowserStore: ObservableObject {
         }
         for id in result.purged { dropPage(id, forget: true) }
 
-        for id in map.tabsToSleep(loaded: Array(webTabs.keys), now: now) {
-            sleepUnlessPlaying(id)
+        // Cheap: unchanged session blobs are not written again.
+        for id in webTabs.keys { saveSession(id) }
+        for id in map.tabsToSleep(loaded: Array(webTabs.keys), now: now, pressure: SessionKeeper.shared.pressure) {
+            sleepIfIdle(id)
         }
+        TimeSpentTracker.shared.commit(now: now)
         if !result.isEmpty { scheduleSave() }
     }
 
-    /// "Sleep Row": unloads the row's pages, except what is on screen and anything playing.
+    /// "Sleep Row": unloads the row's pages, except what is on screen and anything busy.
     func sleepRow(_ trail: TrailID) {
-        for id in map.tabsToSleep(inTrail: trail, loaded: loadedIDs) { sleepUnlessPlaying(id) }
+        for id in map.tabsToSleep(inTrail: trail, loaded: loadedIDs) { sleepIfIdle(id) }
     }
 
-    /// Puts a page to sleep unless it is playing audio or video right now.
-    func sleepUnlessPlaying(_ id: TabID) {
+    /// Puts a page to sleep unless it is busy: playing media, on a call, or holding unsent typing.
+    func sleepIfIdle(_ id: TabID) {
         guard let page = webTabs[id] else { return }
-        let script = "Array.from(document.querySelectorAll('audio,video')).some(function(m){return !m.paused && !m.ended})"
-        page.webView.evaluateJavaScript(script) { result, _ in
-            let playing = (result as? Bool) ?? false
-            Task { @MainActor in
-                let store = BrowserStore.shared
-                guard !playing, id != store.map.activeTabID, store.webTabs[id] != nil else { return }
-                store.saveSession(id)
-                store.dropPage(id, forget: false)
-            }
+        Task { @MainActor [weak self] in
+            let activity = await SessionKeeper.activity(of: page.webView)
+            guard let self, activity.maySleep, self.webTabs[id] === page,
+                  id != self.map.activeTabID, !self.map.onScreen.contains(id),
+                  !AgentStage.shared.holds(id) else { return }
+            self.saveSession(id)
+            self.dropPage(id, forget: false)
+        }
+    }
+
+    /// macOS is short of memory: sleep background pages now rather than at the next sweep.
+    func sleepForMemoryPressure() {
+        for id in map.tabsToSleep(loaded: Array(webTabs.keys), now: Date(), pressure: SessionKeeper.shared.pressure) {
+            sleepIfIdle(id)
+        }
+    }
+
+    /// "Sleep Background Tabs": every loaded page that is not on screen, unless busy.
+    func sleepBackgroundTabs() {
+        for id in map.backgroundTabs(loaded: Array(webTabs.keys)) { sleepIfIdle(id) }
+    }
+
+    /// Saves the pages on screen, every few seconds, so a crash keeps their scroll position.
+    func saveOnScreenSessions() {
+        for id in map.onScreen { saveSession(id) }
+    }
+
+    /// The page's web content process died (crash, or killed by macOS for memory).
+    func pageProcessEnded(_ id: TabID) {
+        guard let page = webTabs[id] else { return }
+        if !map.onScreen.contains(id) {
+            // Background: leave it asleep; it comes back from its last saved session when opened.
+            // No saveSession first: the crashed page's state is empty.
+            dropPage(id, forget: false)
+        } else if let session = persistence.session(for: id), crashGuard.allow(id) {
+            page.webView.interactionState = session
+        } else {
+            page.webView.reload()
         }
     }
 

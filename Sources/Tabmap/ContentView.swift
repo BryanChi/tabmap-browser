@@ -29,13 +29,24 @@ struct ContentView: View {
                         SearchSwitchBar()
                         PageStage()
                     }
+                    ReaderLayer()
                     AppLayer()
-                    Island()
+                    // Camera, microphone, location and notification questions from the page in front.
+                    if !store.overviewShown {
+                        PermissionPromptOverlay(frontWebView: store.frontWebView)
+                    }
+                    // The address island, find and password prompts float at the top of the page,
+                    // so they sit below the search switch bar while it shows.
+                    ZStack(alignment: .top) {
+                        Island()
+                        FindIsland()
+                        PasswordIsland()
+                        AutofillIsland()
+                    }
+                    .padding(.top, SearchSwitchBar.match(store) == nil ? 0 : SearchSwitchBar.height)
                     TabBarHistoryDrop(backX: tabBarBackX)
                     MapHUD()
                     AppDockPill()
-                    FindIsland()
-                    PasswordIsland()
                 }
                 } // page column with tab bar
                 .coordinateSpace(name: TabBarBackButtonX.space)
@@ -48,6 +59,12 @@ struct ContentView: View {
                 .zIndex(2)
             BookmarksLayer()
                 .zIndex(5)
+            ImportLayer()
+                .zIndex(6)
+            OtherMacsLayer()
+                .zIndex(7)
+            AILayer()
+                .zIndex(20)
         }
         .overlay(alignment: .leading) {
             ZStack(alignment: .leading) {
@@ -68,9 +85,13 @@ struct ContentView: View {
         }
         // Claude's pointer, the glow around the page it works on, and its Stop pill.
         .overlay { AgentOverlay() }
+        // Tap ⌥ on its own: letters beside the buttons, apps and tabs they trigger (KeyHints.swift).
+        .modifier(KeyHintLayer())
+        .background(BlueLightOverlay())
         .background(WindowAccessor { store.attach(window: $0) })
         .ignoresSafeArea()
-        .navigationTitle(store.windowTitle)
+        .overlay { PrivateWindowFrame() }
+        .navigationTitle(ProfileContext.current.titled(store.windowTitle))
     }
 }
 

@@ -4,6 +4,16 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+# Build with the Command Line Tools when they carry the macOS 26 SDK (Swift 6.2+): that is what
+# draws the map's controls in real Liquid Glass (MapGlass.swift). Xcode 16 builds still work,
+# with a frosted-material stand-in. Set TABMAP_DEVELOPER_DIR to pick another toolchain.
+CLT=/Library/Developer/CommandLineTools
+if [ -n "${TABMAP_DEVELOPER_DIR:-}" ]; then
+    export DEVELOPER_DIR="$TABMAP_DEVELOPER_DIR"
+elif [ -z "${DEVELOPER_DIR:-}" ] && ls -d "$CLT"/SDKs/MacOSX26*.sdk >/dev/null 2>&1; then
+    export DEVELOPER_DIR="$CLT"
+fi
+
 swift build -c release
 BIN="$(swift build -c release --show-bin-path)/Tabmap"
 
@@ -30,6 +40,13 @@ if [ -n "${TABMAP_SIGN_IDENTITY:-}" ] && [ -n "${TABMAP_TEAM_ID:-}" ] && [ -n "$
     <key>com.apple.developer.team-identifier</key>
     <string>${TABMAP_TEAM_ID}</string>
     <key>com.apple.developer.web-browser.public-key-credential</key>
+    <true/>
+    <!-- The hardened runtime blocks these unless entitled; sites ask per site (SiteSettings.swift). -->
+    <key>com.apple.security.device.camera</key>
+    <true/>
+    <key>com.apple.security.device.audio-input</key>
+    <true/>
+    <key>com.apple.security.personal-information.location</key>
     <true/>
 </dict>
 </plist>

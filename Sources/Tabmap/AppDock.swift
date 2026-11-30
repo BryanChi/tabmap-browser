@@ -28,6 +28,8 @@ final class DockPage: NSObject, ObservableObject, Identifiable, WKNavigationDele
     @Published var canGoForward = false
 
     private var observations: [NSKeyValueObservation] = []
+    /// Keeps the page at its site's zoom (SiteZoom.follow).
+    private var zoomToken: NSObjectProtocol?
     private var dock: AppDock { AppDock.shared }
 
     /// `configuration` is supplied by WebKit when a page opens a new window; it must be used as given.
@@ -41,6 +43,7 @@ final class DockPage: NSObject, ObservableObject, Identifiable, WKNavigationDele
         webView.uiDelegate = self
         webView.allowsBackForwardNavigationGestures = true
         webView.allowsMagnification = true
+        zoomToken = SiteZoom.follow(webView)
         observations = [
             webView.observe(\.title) { [weak self] _, _ in Task { @MainActor [weak self] in self?.sync() } },
             webView.observe(\.url) { [weak self] _, _ in Task { @MainActor [weak self] in self?.sync() } },
@@ -72,6 +75,9 @@ final class DockPage: NSObject, ObservableObject, Identifiable, WKNavigationDele
     func release() -> WKWebView {
         observations.forEach { $0.invalidate() }
         observations = []
+        if let zoomToken { NotificationCenter.default.removeObserver(zoomToken) }
+        zoomToken = nil
+        PermissionCenter.shared.cancel(for: webView)
         webView.navigationDelegate = nil
         webView.uiDelegate = nil
         webView.removeFromSuperview()
@@ -124,6 +130,10 @@ final class DockPage: NSObject, ObservableObject, Identifiable, WKNavigationDele
         return .allow
     }
 
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        SitePermissionHooks.didCommit(webView)
+    }
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         sync()
     }
@@ -171,6 +181,20 @@ final class DockPage: NSObject, ObservableObject, Identifiable, WKNavigationDele
         panel.canChooseFiles = true
         return panel.runModal() == .OK ? panel.urls : nil
     }
+
+    // Site permissions (SiteSettings.swift)
+
+    func webView(_ webView: WKWebView, decideMediaCapturePermissionsFor origin: WKSecurityOrigin,
+                 initiatedBy frame: WKFrameInfo, type: WKMediaCaptureType) async -> WKPermissionDecision {
+        await SitePermissionHooks.mediaCapture(webView, origin: origin, type: type)
+    }
+
+    /// Private WKUIDelegate method; without it WebKit on macOS denies every geolocation request.
+    @objc(_webView:requestGeolocationPermissionForFrame:decisionHandler:)
+    func _webView(_ webView: WKWebView, requestGeolocationPermissionFor frame: WKFrameInfo,
+                  decisionHandler: @escaping (Bool) -> Void) {
+        SitePermissionHooks.geolocation(webView, frame: frame, decisionHandler: decisionHandler)
+    }
 }
 
 /// The dock: which apps exist, which one is in front of the map, and the peeks stacked on each.
@@ -198,8 +222,7 @@ final class AppDock: ObservableObject {
 
     private let fileURL: URL = {
         let fm = FileManager.default
-        let base = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first ?? fm.temporaryDirectory
-        let root = base.appendingPathComponent("Tabmap", isDirectory: true)
+        let root = ProfileContext.current.dataDirectory  // the profile folder
         try? fm.createDirectory(at: root, withIntermediateDirectories: true)
         return root.appendingPathComponent("apps.json")
     }()
@@ -269,6 +292,20 @@ final class AppDock: ObservableObject {
     }
 
     var frontWebView: WKWebView? { frontPage?.webView }
+
+    /// Brings the app (and peek) that owns `webView` to the front. False if the dock does not own it.
+    @discardableResult
+    func reveal(_ webView: WKWebView) -> Bool {
+        if let app = pages.first(where: { $0.value.webView === webView })?.key {
+            if frontID != app { show(app) }
+            return true
+        }
+        if let app = peeks.first(where: { $0.value.contains { $0.webView === webView } })?.key {
+            if frontID != app { show(app) }
+            return true
+        }
+        return false
+    }
 
     // MARK: Apps
 
@@ -452,33 +489,33 @@ final class AppDock: ObservableObject {
 
     // MARK: Keys
 
-    private static let digitKeys: [UInt16: Int] = [18: 1, 19: 2, 20: 3, 21: 4, 23: 5, 22: 6, 26: 7, 28: 8, 25: 9]
-
     private func handleKey(_ event: NSEvent) -> NSEvent? {
         guard event.window === window else { return event }
         let flags = event.modifierFlags.intersection([.command, .option, .control, .shift])
 
-        // ⌘1 to ⌘9 switch to an app from anywhere.
-        if flags == .command, let number = Self.digitKeys[event.keyCode] {
-            return showApp(atShortcut: number) ? nil : event
+        // ⌘1 to ⌘9 (editable in Settings → Shortcuts) switch to an app from anywhere.
+        if let index = ShortcutAction.dockApps.firstIndex(where: { Shortcuts.shared.matches($0, event) }) {
+            return showApp(atShortcut: index + 1) ? nil : event
         }
         guard isFront else { return event }
 
-        switch event.keyCode {
-        case 53 where flags.isEmpty && !store.addressEditing: // escape closes the top peek
-            guard topPeek != nil else { return event }
-            closeTopPeek()
-            return nil
-        case 36 where flags == .command, 76 where flags == .command: // cmd-return opens the peek as a tab
+        // ⌘↩ opens the peek as a tab; ⌘W closes the peek, or leaves the app (it never closes the app).
+        // Both editable in Settings → Shortcuts.
+        if Shortcuts.shared.matches(.dockOpenPeekAsTab, event) {
             guard topPeek != nil else { return event }
             promoteTopPeek()
             return nil
-        case 13 where flags == .command: // cmd-w closes the peek, or leaves the app. It never closes the app.
+        }
+        if Shortcuts.shared.matches(.dockClosePeek, event) {
             if topPeek != nil { closeTopPeek() } else { sendToBack() }
             return nil
-        default:
-            return event
         }
+        if event.keyCode == 53, flags.isEmpty, !store.addressEditing { // escape closes the top peek
+            guard topPeek != nil else { return event }
+            closeTopPeek()
+            return nil
+        }
+        return event
     }
 
     // MARK: Pointer and gestures

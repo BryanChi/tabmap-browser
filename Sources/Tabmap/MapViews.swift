@@ -5,17 +5,19 @@ import TabMapCore
 //   the sidebar, always in view, with tabs as small chips
 //   the overview (⌘E), full window, with tabs as thumbnail cards
 // In both, each row is a trail (X axis: what opened from what) and rows are ordered by
-// how recently they were used (Y axis). Below the horizon line are rows that have closed.
+// how recently they were used, or by when they were started (Y axis, `MapSettings.rowOrder`,
+// picked from the small menu at the end of the top time label). Below the horizon line are rows that have closed.
 
 enum MapStyle {
     case chips, cards
 }
 
-/// One group of rows under a time label.
+/// One group of rows under a label: a time band for the time orders, or a single group named
+/// after the order for the others (Manual, Most time spent, Most tabs).
 private struct MapSection: Identifiable {
-    let band: TimeBand
+    let id: String
+    let label: String
     var trails: [Trail]
-    var id: Int { band.rawValue }
 }
 
 struct TabMapView: View {
@@ -23,22 +25,34 @@ struct TabMapView: View {
     let style: MapStyle
     var query: String = ""
     var selection: TabID?
+    @ObservedObject private var pull = MapPull.shared
 
     var body: some View {
         let layout = store.mapLayout(matching: query)
         let now = Date()
-        let sections = Self.sections(layout.open, map: store.map, now: now)
+        // A live row draws only its open tabs, so one whose only search matches are closed draws nothing.
+        let sections = Self.sections(layout.open.filter(\.hasOpenTabs), map: store.map, now: now)
 
-        VStack(alignment: .leading, spacing: style == .cards ? 18 : 10) {
+        VStack(alignment: .leading, spacing: style == .cards ? 28 : 16) {
+            // ⌥-scroll up (MapPull.swift): a row-to-be fills in above the others.
+            if pull.target == .lane(style) {
+                PullGhost(style: style, lane: true, progress: pull.progress)
+                    .padding(.leading, style == .cards ? 8 : 4)
+                    .id(MapPull.laneGhostID)
+                    .transition(.opacity)
+            }
             ForEach(sections) { section in
-                VStack(alignment: .leading, spacing: style == .cards ? 10 : 5) {
-                    bandLabel(section.band.label)
+                VStack(alignment: .leading, spacing: style == .cards ? 14 : 7) {
+                    bandLabel(section.label, sortMenu: section.id == sections.first?.id)
                     ForEach(section.trails) { trail in
                         labelled(trail, archived: false) {
                             TrailRow(trail: trail, style: style, archived: false, selection: selection)
                         }
+                        // Rows stack newest first, so a new row (⌘T) drops in from the top.
+                        .transition(Self.rowArrival)
                     }
                 }
+                .transition(Self.rowArrival)
             }
 
             if !layout.archived.isEmpty {
@@ -60,7 +74,13 @@ struct TabMapView: View {
         }
         .animation(.spring(response: 0.35, dampingFraction: 0.86), value: layout.open.map(\.id))
         .animation(.spring(response: 0.35, dampingFraction: 0.86), value: layout.archived.map(\.id))
+        .reportsPullMapFrame(style)
+        // The search field a row's empty-slot "+" opens floats over the map, just above that slot.
+        .overlayPreferenceValue(EmptySlotAnchors.self) { InlineNewTabOverlay(style: style, anchors: $0) }
     }
+
+    static let rowArrival = AnyTransition.asymmetric(insertion: .move(edge: .top).combined(with: .opacity),
+                                                     removal: .opacity)
 
     /// The row's name (and, in the overview, its summary) just above the row, with the row's controls on hover.
     private func labelled<Row: View>(_ trail: Trail, archived: Bool, @ViewBuilder row: @escaping () -> Row) -> some View {
@@ -77,23 +97,17 @@ struct TabMapView: View {
         case .cards:
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text(name)
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundColor(.secondary)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(.primary.opacity(0.82))
                     .lineLimit(1)
                     .layoutPriority(1)
-                if let summary, !summary.isEmpty {
-                    Text(summary)
-                        .font(.system(size: 11))
-                        .foregroundColor(.secondary.opacity(0.75))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                }
             }
             .padding(.leading, 4)
+            .help(summary ?? name)
         case .chips:
             Text(name)
                 .font(.system(size: 11, weight: .semibold))
-                .foregroundColor(.secondary)
+                .foregroundColor(.primary.opacity(0.72))
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .padding(.leading, 4)
@@ -101,104 +115,209 @@ struct TabMapView: View {
         }
     }
 
-    private func bandLabel(_ text: String) -> some View {
-        Text(text.uppercased())
-            .font(.system(size: 10, weight: .semibold))
-            .foregroundColor(.secondary)
-            .padding(.leading, 4)
+    /// A time group's heading: small spaced capitals and a hairline running to the edge,
+    /// so groups read as separate blocks without boxes around them.
+    private func bandLabel(_ text: String, sortMenu: Bool = false) -> some View {
+        HStack(spacing: 10) {
+            Text(text.uppercased())
+                .font(.system(size: style == .cards ? 10 : 9, weight: .semibold))
+                .tracking(0.9)
+                .foregroundColor(.secondary.opacity(0.8))
+                .fixedSize()
+            Rectangle().fill(Color.primary.opacity(0.07)).frame(height: 1)
+            if sortMenu { RowOrderMenu(style: style) }
+        }
+        .padding(.leading, style == .cards ? 6 : 4)
+        .padding(.trailing, 2)
+        .reportsBandLabel(text, style: style)
     }
 
     private var horizon: some View {
-        HStack(spacing: 8) {
-            Rectangle().fill(Color.secondary.opacity(0.3)).frame(height: 1)
+        HStack(spacing: 10) {
+            Rectangle().fill(Color.primary.opacity(0.12)).frame(height: 1)
             Text("CLOSED")
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundColor(.secondary)
+                .font(.system(size: style == .cards ? 10 : 9, weight: .semibold))
+                .tracking(0.9)
+                .foregroundColor(.secondary.opacity(0.8))
                 .fixedSize()
-            Rectangle().fill(Color.secondary.opacity(0.3)).frame(height: 1)
+            Rectangle().fill(Color.primary.opacity(0.12)).frame(height: 1)
         }
-        .padding(.top, 6)
-        .help("Tabs below this line were closed. Click one to bring it back.")
+        .padding(.top, style == .cards ? 10 : 4)
+        .help("Tabs below this line were closed. Click one to bring it back. Closed rows with a single page, and ones you delete or leave unused, are in Closed Rows (the trash button).")
     }
 
     private static func sections(_ trails: [Trail], map: TabMap, now: Date) -> [MapSection] {
+        let order = map.settings.rowOrder
+        guard order.isTimeBased else {
+            if trails.isEmpty { return [] }
+            let label: String
+            switch order {
+            case .manual: label = "Your order"
+            case .timeSpent: label = "Most time spent"
+            default: label = "Most tabs"
+            }
+            return [MapSection(id: "order-" + order.rawValue, label: label, trails: trails)]
+        }
         var sections: [MapSection] = []
+        var lastBand: TimeBand?
         for trail in trails {
-            let band = TimeBand.band(for: map.recency(ofTrail: trail.id), now: now)
-            if let last = sections.indices.last, sections[last].band == band {
+            let band = TimeBand.band(for: map.sortDate(ofTrail: trail.id), now: now)
+            if let last = sections.indices.last, lastBand == band {
                 sections[last].trails.append(trail)
             } else {
-                sections.append(MapSection(band: band, trails: [trail]))
+                sections.append(MapSection(id: "band-\(band.rawValue)", label: band.label, trails: [trail]))
+                lastBand = band
             }
         }
         return sections
     }
 }
 
+/// What the Y axis sorts rows by, as a faint "↕ LAST USED" at the end of the top time label.
+/// Click it for a menu of orders. Saved with the map's settings.
+private struct RowOrderMenu: View {
+    @EnvironmentObject private var store: BrowserStore
+    let style: MapStyle
+    @State private var hovered = false
+
+    var body: some View {
+        let order = store.map.settings.rowOrder
+        Menu {
+            Picker("Sort rows by", selection: Binding(
+                get: { store.map.settings.rowOrder },
+                set: { new in
+                    withAnimation(.spring(response: 0.35, dampingFraction: 0.86)) {
+                        store.updateSettings { $0.rowOrder = new }
+                    }
+                })) {
+                ForEach(RowOrder.allCases) { Text($0.label).tag($0) }
+            }
+            .pickerStyle(.inline)
+        } label: {
+            HStack(spacing: 3) {
+                Image(systemName: "arrow.up.arrow.down")
+                    .font(.system(size: style == .cards ? 8 : 7, weight: .semibold))
+                if style == .cards || hovered {
+                    Text(order.label.uppercased())
+                        .font(.system(size: style == .cards ? 10 : 9, weight: .semibold))
+                        .tracking(0.9)
+                }
+            }
+            .foregroundColor(.secondary.opacity(hovered ? 0.9 : 0.5))
+            .contentShape(Rectangle())
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .onHover { hovered = $0 }
+        .help("Sort rows by: \(order.label.lowercased()). Click to change.")
+    }
+}
+
 struct TrailRow: View {
     @EnvironmentObject private var store: BrowserStore
+    @ObservedObject private var drag = TabDragState.shared
     let trail: Trail
     let style: MapStyle
     let archived: Bool
     let selection: TabID?
+    @ObservedObject private var pull = MapPull.shared
+    @State private var rowHovered = false
 
-    /// A live row shows at most this many closed tabs; older ones sit behind the "+N" button.
-    static let shownClosedLimit = 8
+    static let tabArrival = AnyTransition.asymmetric(insertion: .move(edge: .trailing).combined(with: .opacity),
+                                                     removal: .opacity)
 
-    /// How a row is drawn: `leading` tabs first (all of them in an archived row), then a gap and the
-    /// `closed` tabs of a live row, then `hidden` closed tabs behind a button. `trail.tabs` comes from
-    /// `layout()`, which already puts closed tabs last, most recently closed first.
-    static func parts(of trail: Trail, archived: Bool) -> (leading: [MapTab], closed: [MapTab], hidden: [MapTab]) {
-        guard !archived else { return (trail.tabs, [], []) }
-        let open = trail.tabs.filter { !$0.isClosed }
-        let closed = trail.tabs.filter(\.isClosed)
-        return (open, Array(closed.prefix(shownClosedLimit)), Array(closed.dropFirst(shownClosedLimit)))
+    /// The tabs a row draws: every tab of a closed row, only the open tabs of a live row.
+    /// A live row's closed tabs leave the map at once and are found in the row's history (LaneHistoryButton).
+    static func shownTabs(of trail: Trail, archived: Bool) -> [MapTab] {
+        archived ? trail.tabs : trail.tabs.filter { !$0.isClosed }
     }
 
     var body: some View {
-        let parts = Self.parts(of: trail, archived: archived)
+        // While a tab is dragged, the row already shows it where it would land (TabDrag.swift).
+        let preview = drag.preview(leading: Self.shownTabs(of: trail, archived: archived), closed: [],
+                                   trailID: trail.id, lookup: { store.map.tab($0) })
+        let shown = preview.leading
+        let draggedAt = drag.dragging.flatMap { id in shown.firstIndex { $0.id == id } }
         let spacing: CGFloat = style == .cards ? 10 : 4
         ScrollViewReader { proxy in
             VStack(alignment: .leading, spacing: 0) {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 0) {
                         HStack(spacing: spacing) {
-                            ForEach(parts.leading) { tab in placed(tab, acceptsDrops: true) }
-                        }
-                        if !parts.closed.isEmpty {
-                            closedGap
-                            HStack(spacing: spacing) {
-                                // Closed tabs at the end can be dragged out but are not drop targets.
-                                ForEach(parts.closed) { tab in placed(tab, acceptsDrops: false) }
-                                if !parts.hidden.isEmpty {
-                                    MoreClosedTabsButton(tabs: parts.hidden) { store.choose($0) }
-                                }
+                            // Tabs run left to right in the order they opened, so a new one (⌘-click)
+                            // slides in from the right.
+                            ForEach(Array(shown.enumerated()), id: \.element.id) { i, tab in
+                                placed(tab, acceptsDrops: true,
+                                       placeholder: draggedAt.map { $0 < i ? .leading : .trailing },
+                                       ghost: preview.ghost == tab.id)
+                                    .transition(Self.tabArrival)
                             }
+                        }
+                        .animation(.spring(response: 0.35, dampingFraction: 0.86), value: shown.map(\.id))
+                        // ⌥-scroll right (MapPull.swift): a tab-to-be fills in past the last open tab.
+                        // Otherwise that slot is a click target for a new tab in the row.
+                        if pulling {
+                            PullGhost(style: style, lane: false, progress: pull.progress)
+                                .padding(.leading, spacing)
+                                .id(MapPull.tabGhostID)
+                                .transition(.opacity)
+                        } else if !archived {
+                            // The "+" asks what to open first, in a field floating over the slot (InlineNewTab.swift).
+                            EmptyTabSlot(style: style, rowHovered: rowHovered) {
+                                InlineNewTab.shared.open(trail: trail.id, style: style)
+                            }
+                            .anchorPreference(key: EmptySlotAnchors.self, value: .bounds) { [trail.id: $0] }
+                            .padding(.leading, spacing)
                         }
                     }
                     .padding(style == .cards ? 8 : 4)
                 }
+                // Cards scrolled past either end stay inside the lane's rounded edge, fading out
+                // in the lane's padding rather than running over its border.
+                .clipShape(RoundedRectangle(cornerRadius: laneCorner - 1, style: .continuous).inset(by: 1))
+                .mask(laneEdgeFade)
             }
-            .background(
-                RoundedRectangle(cornerRadius: style == .cards ? 14 : 9)
-                    .fill(Color.primary.opacity(isActiveTrail ? 0.08 : 0.035))
-            )
-            .trailDrop(trail: trail, cornerRadius: style == .cards ? 14 : 9)
+            .background(laneBackground)
+            .animation(.easeOut(duration: 0.15), value: rowHovered)
+            .trailDrop(trail: trail, cornerRadius: laneCorner)
+            .modifier(PullRowReport(trail: trail.id, style: style, enabled: !archived))
+            .onHover { rowHovered = $0 }
+            .onChange(of: pull.progress) { _ in
+                // Keep the growing ghost in view.
+                if pulling { proxy.scrollTo(MapPull.tabGhostID, anchor: .trailing) }
+            }
             .onChange(of: store.map.activeTabID) { id in
                 reveal(id, proxy)
             }
             .onChange(of: selection) { id in
                 reveal(id, proxy)
             }
+            .onAppear {
+                // The map has just opened (often zooming out of the current page): start with the
+                // current tab in view, without animation, so the page shrinks onto the right spot.
+                revealNow(selection ?? store.map.activeTabID, proxy)
+            }
         }
     }
 
-    private func placed(_ tab: MapTab, acceptsDrops: Bool) -> some View {
+    private func revealNow(_ id: TabID?, _ proxy: ScrollViewProxy) {
+        guard let id, trail.tabs.contains(where: { $0.id == id }) else { return }
+        proxy.scrollTo(id, anchor: .center)
+        // Once more after the first layout pass, when the row knows its width.
+        DispatchQueue.main.async { proxy.scrollTo(id, anchor: .center) }
+    }
+
+    private func placed(_ tab: MapTab, acceptsDrops: Bool, placeholder: HorizontalEdge? = nil,
+                        ghost: Bool = false) -> some View {
         cell(tab)
             .overlay(alignment: .topTrailing) { DownloadBadge(tabID: tab.id, style: style) }
-            .tabDragDrop(tab: tab, cornerRadius: style == .cards ? 8 : 6, acceptsDrops: acceptsDrops)
+            .tabDragDrop(tab: tab, cornerRadius: style == .cards ? TabCard.corner : TabChip.corner, acceptsDrops: acceptsDrops,
+                         placeholder: tab.id == drag.dragging ? nil : placeholder)
+            .opacity(ghost ? 0 : 1)
             .modifier(SplitMarker(tab: tab, trail: trail, style: style))
             .mapSelectionMark(tab.id, style: style)
+            .keyHintSpot("tab:\(tab.id.uuidString)", scope: style == .cards ? .map : .page, edge: .topLeading)
             .id(tab.id)
             .contentShape(Rectangle())
             .onTapGesture { store.choose(tab.id) }
@@ -206,12 +325,51 @@ struct TrailRow: View {
             .help(tooltip(tab))
     }
 
-    /// The space between a live row's open tabs and its closed ones, with a faint line in the middle.
-    private var closedGap: some View {
-        Rectangle()
-            .fill(Color.secondary.opacity(0.3))
-            .frame(width: 1, height: style == .cards ? 110 : 16)
-            .frame(width: style == .cards ? 18 : 10)
+    private var pulling: Bool { !archived && pull.target == .tab(trail.id, style) }
+
+    private var laneCorner: CGFloat { style == .cards ? 16 : 10 }
+
+    /// The tray's rim: in shadow along the top, catching light along the bottom lip.
+    private static let lip = LinearGradient(
+        stops: [.init(color: .black.opacity(0.35), location: 0),
+                .init(color: .white.opacity(0.03), location: 0.5),
+                .init(color: .white.opacity(0.16), location: 1)],
+        startPoint: .top, endPoint: .bottom)
+
+    /// Opaque in the middle, fading to clear across the lane's side padding.
+    private var laneEdgeFade: some View {
+        let fade: CGFloat = style == .cards ? 8 : 4
+        return HStack(spacing: 0) {
+            LinearGradient(colors: [.clear, .black], startPoint: .leading, endPoint: .trailing).frame(width: fade)
+            Color.black
+            LinearGradient(colors: [.black, .clear], startPoint: .leading, endPoint: .trailing).frame(width: fade)
+        }
+    }
+
+    /// Each row sits on its own faint plate with a hairline edge, so neighbouring rows read as
+    /// separate lanes on the black window. The current row's plate is a step brighter, and a
+    /// hovered one lifts a little. Closed rows stay flatter than live ones.
+    private var laneBackground: some View {
+        let shape = RoundedRectangle(cornerRadius: laneCorner, style: .continuous)
+        // Darker on the current row, a little lighter under the pointer.
+        let depth: Double = archived ? 0.16 : (isActiveTrail ? 0.34 : (rowHovered ? 0.2 : 0.26))
+        // A recessed tray: the blur behind is frosted out, darkened, and shaded from the top edge
+        // inward, with a thin highlight along the bottom lip. Cards sit in it and rise out of it on
+        // hover, while the glass controls float above everything.
+        return shape.fill(.ultraThinMaterial)
+            .overlay(shape.fill(Color.black.opacity(depth)))
+            .overlay(shape.fill(Color.black.opacity(0.0001)
+                .shadow(.inner(color: .black.opacity(0.55), radius: 7, y: 3))))
+            .overlay(shape.strokeBorder(Self.lip, lineWidth: 1))
+            .overlay {
+                if isActiveTrail && !archived {
+                    shape.strokeBorder(Color.accentColor.opacity(0.35), lineWidth: 1)
+                }
+            }
+            // Closed rows get diagonal hatching: set aside, but no dimmer.
+            .overlay {
+                if archived { TextureFill(texture: .hatch, opacity: 0.1).clipShape(shape) }
+            }
     }
 
     private var isActiveTrail: Bool {
@@ -258,6 +416,7 @@ struct TrailRow: View {
                 Button("Move to New Row") { store.moveTab(tab.id, to: .newTrail) }
             }
             Button(tab.pinned ? "Unpin" : "Pin (Never Auto-Close)") { store.togglePin(tab.id) }
+            MuteMenuItem(tabID: tab.id)
             if !tab.isBlank {
                 Button("Keep in Dock") {
                     store.choose(tab.id)
@@ -279,54 +438,111 @@ struct TrailRow: View {
     }
 }
 
-/// The "+N" capsule at the end of a live row; lists the closed tabs that are not drawn.
-struct MoreClosedTabsButton: View {
-    let tabs: [MapTab]
-    let choose: (TabID) -> Void
+/// The clock button in a live row's header: the row's history, its closed tabs (most recently closed
+/// first). The map itself only draws a live row's open tabs. Click a page to bring it back into the row.
+struct LaneHistoryButton: View {
+    @EnvironmentObject private var store: BrowserStore
+    let trailID: TrailID
+    let style: MapStyle
     @State private var showing = false
 
-    private let rowHeight: CGFloat = 26
+    private let rowHeight: CGFloat = 28
+
+    /// The row's closed pages, most recently closed first, read from the whole map (not a search-filtered row).
+    static func closedTabs(of trail: Trail?) -> [MapTab] {
+        guard let trail, trail.hasOpenTabs else { return [] }
+        return trail.tabs.filter { $0.isClosed && !$0.isBlank }
+            .sorted { ($0.closedAt ?? .distantPast) > ($1.closedAt ?? .distantPast) }
+    }
 
     var body: some View {
-        Button { showing = true } label: {
-            Text("+\(tabs.count)")
-                .font(.system(size: 11, weight: .medium))
-                .foregroundColor(.secondary)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(Capsule().fill(Color.primary.opacity(0.08)))
-        }
-        .buttonStyle(.plain)
-        .help("\(tabs.count) more closed tabs")
-        .popover(isPresented: $showing, arrowEdge: .bottom) {
-            ScrollView(.vertical) {
-                VStack(alignment: .leading, spacing: 0) {
-                    ForEach(tabs) { tab in
-                        Button {
-                            showing = false
-                            choose(tab.id)
-                        } label: {
-                            HStack(spacing: 8) {
-                                FaviconView(url: tab.url, size: 14)
-                                Text(tab.displayTitle)
-                                    .font(.system(size: 12))
-                                    .lineLimit(1)
-                                    .truncationMode(.tail)
-                                Spacer(minLength: 0)
-                            }
-                            .padding(.horizontal, 10)
-                            .frame(height: rowHeight)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .help(tab.url?.absoluteString ?? tab.displayTitle)
-                    }
-                }
-                .padding(.vertical, 6)
+        let tabs = Self.closedTabs(of: store.map.trail(trailID))
+        if !tabs.isEmpty {
+            Button { showing = true } label: {
+                Image(systemName: "clock.arrow.circlepath")
+                    .frame(width: 14, height: 14)
+                    .mapGlassBubble(style == .cards ? 24 : 20)
             }
-            .frame(width: 300, height: min(320, CGFloat(tabs.count) * rowHeight + 12))
+            .buttonStyle(.plain)
+            .help("History of this row: \(tabs.count) closed \(tabs.count == 1 ? "tab" : "tabs")")
+            .popover(isPresented: $showing, arrowEdge: .bottom) { list(tabs) }
+            .onChange(of: showing) { open in
+                // Keep the row's buttons out (and this button still) while the list is open.
+                if open { RowHoverHold.shared.trail = trailID }
+                else if RowHoverHold.shared.trail == trailID { RowHoverHold.shared.trail = nil }
+            }
         }
     }
+
+    private func list(_ tabs: [MapTab]) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text("Closed in this row")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(.secondary)
+                Spacer()
+                if tabs.count > 1 {
+                    Button("Reopen All") {
+                        showing = false
+                        store.editMap { $0.reopen(tabs.map(\.id)) }
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.system(size: 11))
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.top, 8)
+            .padding(.bottom, 4)
+            ScrollView(.vertical) {
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(tabs) { tab in entry(tab) }
+                }
+                .padding(.bottom, 6)
+            }
+            .frame(height: min(320, CGFloat(tabs.count) * rowHeight + 6))
+        }
+        .frame(width: 320)
+    }
+
+    private func entry(_ tab: MapTab) -> some View {
+        HStack(spacing: 8) {
+            Button {
+                showing = false
+                store.choose(tab.id)
+            } label: {
+                HStack(spacing: 8) {
+                    FaviconView(url: tab.url, size: 14)
+                    Text(tab.displayTitle)
+                        .font(.system(size: 12))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 4)
+                    if let closed = tab.closedAt {
+                        Text(Self.relative.localizedString(for: closed, relativeTo: Date()))
+                            .font(.system(size: 11))
+                            .foregroundColor(.secondary)
+                            .fixedSize()
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help((tab.url?.absoluteString ?? tab.displayTitle) + "\nClick to reopen in this row.")
+            Button { store.forgetTab(tab.id) } label: {
+                Image(systemName: "xmark").font(.system(size: 9, weight: .semibold)).foregroundColor(.secondary)
+            }
+            .buttonStyle(.plain)
+            .help("Forget this tab")
+        }
+        .padding(.horizontal, 10)
+        .frame(height: rowHeight)
+    }
+
+    private static let relative: RelativeDateTimeFormatter = {
+        let f = RelativeDateTimeFormatter()
+        f.unitsStyle = .short
+        return f
+    }()
 }
 
 struct TabChip: View {
@@ -334,6 +550,9 @@ struct TabChip: View {
     let isActive: Bool
     let isLoaded: Bool
     let collapsed: Bool
+    @State private var hovered = false
+
+    static let corner: CGFloat = 7
 
     var body: some View {
         HStack(spacing: 6) {
@@ -358,11 +577,15 @@ struct TabChip: View {
         .frame(maxWidth: collapsed ? nil : 150, alignment: .leading)
         .fixedSize(horizontal: true, vertical: false)
         .background(
-            RoundedRectangle(cornerRadius: 6)
-                .fill(isActive ? Color.accentColor : Color.primary.opacity(0.07))
+            RoundedRectangle(cornerRadius: Self.corner, style: .continuous)
+                .fill(isActive ? Color.accentColor : Color.primary.opacity(hovered ? 0.12 : 0.06))
         )
-        .foregroundColor(isActive ? .white : .primary)
-        .opacity(tab.isClosed ? 0.45 : (isLoaded || isActive ? 1 : 0.72))
+        .foregroundColor(isActive ? .white : .primary.opacity(hovered ? 1 : 0.86))
+        .opacity(tab.isClosed ? 0.45 : (isLoaded || isActive || hovered ? 1 : 0.72))
+        .shadow(color: .black.opacity(hovered ? 0.4 : 0), radius: 4, y: 2)
+        .scaleEffect(hovered ? 1.06 : 1)
+        .onHover { hovered = $0 }
+        .animation(.spring(response: 0.26, dampingFraction: 0.62), value: hovered)
     }
 }
 
@@ -374,7 +597,9 @@ struct TabCard: View {
     let image: NSImage?
     /// Only here so the card redraws when a new thumbnail is saved.
     let version: Int
+    @State private var hovered = false
 
+    static let corner: CGFloat = 10
     private let width: CGFloat = 208
     private let height: CGFloat = 130
 
@@ -382,6 +607,10 @@ struct TabCard: View {
         VStack(alignment: .leading, spacing: 6) {
             ZStack {
                 Color(nsColor: .controlBackgroundColor)
+                if image == nil {
+                    // No thumbnail yet: a soft dot grid behind the site icon instead of a flat box.
+                    TextureFill(texture: .dots, opacity: 0.12)
+                }
                 if let image {
                     Image(nsImage: image)
                         .resizable()
@@ -392,22 +621,33 @@ struct TabCard: View {
                 } else {
                     FaviconView(url: tab.url, size: 36)
                 }
+                // A playing video shows live here while the overview is open (MediaActivity.swift).
+                if !tab.isClosed { LiveVideoLayer(tabID: tab.id) }
             }
             .frame(width: width, height: height)
             .overlay(alignment: .topLeading) { SourceAppCorner(app: tab.sourceApp) }
+            // Playing or muted: a speaker to mute / unmute (TabAudio.swift).
+            .overlay(alignment: .bottomTrailing) {
+                if soundShown { TabSoundButton(tabID: tab.id, size: 11, chip: true).padding(6) }
+            }
             .reportsCardFrame(for: tab.id)
-            .clipShape(RoundedRectangle(cornerRadius: 8))
+            .clipShape(RoundedRectangle(cornerRadius: Self.corner, style: .continuous))
             .overlay(
-                RoundedRectangle(cornerRadius: 8)
-                    .strokeBorder(borderColor, lineWidth: isSelected || isActive ? 3 : 1)
+                RoundedRectangle(cornerRadius: Self.corner, style: .continuous)
+                    .strokeBorder(borderColor, lineWidth: borderWidth)
             )
+            // A soft drop shadow lifts the thumbnail off its lane; a little more under the pointer.
+            .shadow(color: .black.opacity(hovered ? 0.55 : 0.35), radius: hovered ? 9 : 5, y: hovered ? 5 : 2)
+            .modifier(SoundGlow(tabID: tab.id, enabled: soundShown))
 
             HStack(spacing: 6) {
                 FaviconView(url: tab.url, size: 14)
                 Text(tab.displayTitle)
-                    .font(.system(size: 12))
+                    .font(.system(size: 12, weight: isActive ? .semibold : .regular))
+                    .foregroundColor(.primary.opacity(isActive || isSelected || hovered ? 1 : 0.78))
                     .lineLimit(1)
                 Spacer(minLength: 0)
+                SoundBars(tabID: tab.id, enabled: soundShown)
                 if tab.pinned {
                     Image(systemName: "pin.fill").font(.system(size: 9)).foregroundColor(.secondary)
                 }
@@ -419,18 +659,38 @@ struct TabCard: View {
             .frame(width: width, alignment: .leading)
         }
         .opacity(tab.isClosed ? 0.6 : 1)
+        // Under the pointer a card pops: it grows a little and lifts on a deeper shadow.
+        .scaleEffect(hovered ? 1.04 : 1, anchor: .center)
+        .onHover { hovered = $0 }
+        .animation(.spring(response: 0.28, dampingFraction: 0.62), value: hovered)
         // A tab a link just opened pops into its row (NewTabHop.swift).
         .modifier(NewTabPop(tabID: tab.id))
     }
 
+    /// Only a page that is still in memory can be making sound.
+    private var soundShown: Bool { !tab.isClosed && (isLoaded || isActive) }
+
     private var borderColor: Color {
         if isSelected { return .accentColor }
-        if isActive { return Color.accentColor.opacity(0.5) }
-        return Color.primary.opacity(0.12)
+        if isActive { return Color.accentColor.opacity(0.75) }
+        return Color.primary.opacity(hovered ? 0.3 : 0.1)
+    }
+
+    private var borderWidth: CGFloat {
+        if isSelected { return 2.5 }
+        return isActive ? 2 : 1
     }
 }
 
 // MARK: Sidebar
+
+/// The trash button in the map's header: opens the closed-rows history (ClosedRowsWindow.swift).
+struct ClosedRowsButton: View {
+    var body: some View {
+        Button { ClosedRowsWindow.shared.show() } label: { Image(systemName: "trash") }
+            .help("Closed Rows: closed rows the map no longer shows")
+    }
+}
 
 /// Pinned, it sits beside the page; `floating`, it slides in over the page from the left edge.
 struct MapSidebar: View {
@@ -447,12 +707,13 @@ struct MapSidebar: View {
                     Image(systemName: store.sidebarShown ? "pin.slash" : "pin")
                 }
                 .help(store.sidebarShown ? "Unpin the map sidebar (⇧⌘S)" : "Pin the map sidebar open (⇧⌘S)")
+                ClosedRowsButton()
                 Button { store.newTrail() } label: { Image(systemName: "plus") }
                     .help("New trail (⌘T)")
             }
             .buttonStyle(.borderless)
             .padding(.horizontal, 12)
-            .padding(.top, 34) // clear of the window buttons
+            .padding(.top, 34 - Self.inset) // clear of the window buttons
             .padding(.bottom, 10)
             .background(WindowDragArea()) // the header moves the window; its buttons stay clickable
 
@@ -460,69 +721,112 @@ struct MapSidebar: View {
 
             MergeSuggestionBanner(advisor: store.mergeAdvisor, compact: true)
             RowClosedBanner(compact: true)
-            ScrollView(.vertical) {
-                TabMapView(style: .chips)
-                    .padding(.horizontal, 8)
-                    .padding(.bottom, 12)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+            ScrollViewReader { proxy in
+                ScrollView(.vertical) {
+                    TabMapView(style: .chips)
+                        .padding(.horizontal, 8)
+                        .padding(.bottom, 12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .overlay(alignment: .top) { NewTrailDropStrip(style: .chips) }
+                .modifier(PullLaneReveal(style: .chips, proxy: proxy))
+                .stickyBandPill(style: .chips, topInset: 0)
             }
-            .overlay(alignment: .bottom) { NewTrailDropStrip(style: .chips) }
         }
+        // The map floats as a rounded glass panel, inset from the window's edges.
+        .clipShape(RoundedRectangle(cornerRadius: Self.corner, style: .continuous))
+        .mapGlass(in: RoundedRectangle(cornerRadius: Self.corner, style: .continuous))
+        .padding(Self.inset)
         .background {
-            if floating {
-                Rectangle().fill(.regularMaterial)
-            } else {
-                Color(nsColor: .windowBackgroundColor)
-            }
+            if !floating { MapBackdrop() }
         }
     }
+
+    static let inset: CGFloat = 8
+    static let corner: CGFloat = 18
 }
 
 // MARK: Overview
 
 struct MapOverview: View {
     @EnvironmentObject private var store: BrowserStore
+    /// Height of the floating glass bar; the map scrolls beneath it.
+    @State private var headerHeight: CGFloat = 82
 
     var body: some View {
-        VStack(spacing: 0) {
+        ScrollViewReader { proxy in
+            ScrollView(.vertical) {
+                VStack(spacing: 0) {
+                    // Banners scroll with the map, starting just under the floating bar.
+                    if store.overviewQuery.isEmpty { MergeSuggestionBanner(advisor: store.mergeAdvisor, compact: false) }
+                    RowClosedBanner(compact: false)
+                    AppDockOverviewRow()
+                    TabMapView(style: .cards, query: store.overviewQuery, selection: store.overviewSelection)
+                        .padding(20)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .mapSelectionContent()
+                    // Pages from history that match the search (MapHistoryResults.swift).
+                    if !store.overviewQuery.isEmpty { MapHistoryResultsList() }
+                }
+                .padding(.top, headerHeight)
+            }
+            .overlay { MapSelectionLayer() }
+            .overlay(alignment: .top) { NewTrailDropStrip(style: .cards).padding(.top, headerHeight) }
+            .modifier(PullLaneReveal(style: .cards, proxy: proxy))
+            .stickyBandPill(style: .cards, topInset: headerHeight)
+            .onChange(of: store.overviewSelection) { id in
+                guard let id else { return }
+                withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo(id) }
+            }
+            .onAppear {
+                // Zooming out into the map: the current tab's card is always in view, at once
+                // (no animation), so the shrinking page lands on it.
+                guard let id = store.overviewSelection ?? store.map.activeTabID else { return }
+                proxy.scrollTo(id, anchor: .center)
+                DispatchQueue.main.async { proxy.scrollTo(id, anchor: .center) }
+            }
+        }
+        .overlay(alignment: .top) { header }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(MapBackdrop())
+        .onChange(of: store.overviewQuery) { _ in store.overviewQueryChanged() }
+    }
+
+    /// The search field as a glass capsule floating over the map.
+    private var header: some View {
+        VStack(spacing: 8) {
             HStack(spacing: 10) {
                 Image(systemName: "magnifyingglass").foregroundColor(.secondary)
                 NativeTextField(text: $store.overviewQuery,
                                 placeholder: "Search tabs and groups",
-                                fontSize: 16,
+                                fontSize: 15,
                                 focusOnAppear: true)
                     .frame(height: 22)
                 Text("arrows to move · return to open · ⌘W to close · esc to dismiss")
                     .font(.system(size: 11))
                     .foregroundColor(.secondary)
+                    .lineLimit(1)
                     .fixedSize()
+                ClosedRowsButton()
+                    .buttonStyle(.borderless)
             }
+            .padding(.horizontal, 18)
+            .frame(height: 44)
+            .frame(maxWidth: 860)
+            .mapGlass(in: Capsule())
             .padding(.horizontal, 20)
-            .padding(.top, 38) // clear of the window buttons
-            .padding(.bottom, 14)
-            .background(WindowDragArea())
-            Divider()
-            if store.overviewQuery.isEmpty { MergeSuggestionBanner(advisor: store.mergeAdvisor, compact: false) }
-            RowClosedBanner(compact: false)
-            AppDockOverviewRow()
-
-            ScrollViewReader { proxy in
-                ScrollView(.vertical) {
-                    TabMapView(style: .cards, query: store.overviewQuery, selection: store.overviewSelection)
-                        .padding(20)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .mapSelectionContent()
-                }
-                .overlay { MapSelectionLayer() }
-                .overlay(alignment: .bottom) { NewTrailDropStrip(style: .cards) }
-                .onChange(of: store.overviewSelection) { id in
-                    guard let id else { return }
-                    withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo(id) }
-                }
-            }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color(nsColor: .windowBackgroundColor))
-        .onChange(of: store.overviewQuery) { _ in store.overviewQueryChanged() }
+        .padding(.top, 34) // clear of the window buttons
+        .padding(.bottom, 4)
+        .frame(maxWidth: .infinity)
+        .background(alignment: .top) {
+            // The strip the window buttons sit in still moves the window.
+            WindowDragArea().frame(height: 30)
+        }
+        .background(GeometryReader { g in
+            Color.clear.onAppear { headerHeight = g.size.height }
+                .onChange(of: g.size.height) { headerHeight = $0 }
+        })
     }
 }
+

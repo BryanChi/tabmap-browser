@@ -73,7 +73,9 @@ final class TabMapTests: XCTestCase {
         XCTAssertTrue(map.tab(old)!.isClosed)
         let layout = map.layout()
         XCTAssertEqual(layout.open.map { $0.tabs[0].id }, [cur])
-        XCTAssertEqual(layout.archived.map { $0.tabs[0].id }, [old])
+        // A closed row with a single page goes to the closed-rows history, not below the horizon.
+        XCTAssertTrue(layout.archived.isEmpty)
+        XCTAssertEqual(map.historyRows().map { $0.tabs[0].id }, [old])
     }
 
     func testActiveAndPinnedTabsAreNeverAutoClosed() {

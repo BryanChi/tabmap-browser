@@ -6,7 +6,7 @@ import TabMapCore
 // Goes in Sources/Tabmap.
 
 /// Runs downloads and remembers them. Files are saved to ~/Downloads; the list is kept in
-/// ~/Library/Application Support/Tabmap/downloads.json and outlives the tabs the files came from.
+/// the profile folder's downloads.json and outlives the tabs the files came from.
 @MainActor
 final class DownloadStore: NSObject, ObservableObject, WKDownloadDelegate {
     static let shared = DownloadStore()
@@ -41,8 +41,7 @@ final class DownloadStore: NSObject, ObservableObject, WKDownloadDelegate {
 
     private override init() {
         let fm = FileManager.default
-        let base = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first ?? fm.temporaryDirectory
-        let root = base.appendingPathComponent("Tabmap", isDirectory: true)
+        let root = ProfileContext.current.dataDirectory  // the profile folder
         try? fm.createDirectory(at: root, withIntermediateDirectories: true)
         fileURL = root.appendingPathComponent("downloads.json")
         picturesDir = root.appendingPathComponent("download-pages", isDirectory: true)

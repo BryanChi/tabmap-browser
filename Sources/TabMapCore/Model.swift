@@ -21,6 +21,9 @@ public struct MapTab: Codable, Identifiable, Equatable {
     public var movedByHandAt: Date?
     /// The app that handed Tabmap this link (Claude, Slack, Mail...), when it came from outside.
     public var sourceApp: SourceApp?
+    /// Seconds the person has spent on this tab as the visible page of the key window.
+    /// Drives the "Most time spent" row order. Nil until any time is recorded.
+    public var timeSpent: TimeInterval?
 
     public init(id: TabID = TabID(), url: URL?, title: String = "", openerID: TabID? = nil, now: Date) {
         self.id = id
@@ -73,6 +76,13 @@ public struct Trail: Codable, Identifiable, Equatable {
     public var namedByHand: Bool?
     /// A star or other emoji the person put on the row so it stands out. Nil when unmarked.
     public var mark: String?
+    /// When the closed row was moved out of the map into the closed-rows history, by hand or because
+    /// it went unused. Only counts while the row stays closed: reopening and closing it again brings
+    /// it back to the map's closed section. See TabMap+ClosedHistory.swift.
+    public var historyAt: Date?
+    /// Where the person placed the row in the "Manual" row order (higher is nearer the top).
+    /// Nil for rows never placed by hand; they sort by when they were started. See `TabMap.moveRow`.
+    public var manualRank: Double?
 
     public init(id: TrailID = TrailID(), tabs: [MapTab]) {
         self.id = id
@@ -119,6 +129,61 @@ public struct Trail: Codable, Identifiable, Equatable {
         let pool = hasOpenTabs ? openTabs : tabs
         return pool.map(\.lastAccessedAt).max() ?? .distantPast
     }
+
+    /// When the row was started: the earliest creation time among its tabs, open or closed.
+    public var startedAt: Date {
+        tabs.map(\.createdAt).min() ?? .distantPast
+    }
+
+    /// The time a time-based row order sorts this row by, newest on top.
+    /// Orders that are not about time (manual, time spent, most tabs) use `recency`.
+    public func sortDate(_ order: RowOrder) -> Date {
+        switch order {
+        case .created: return startedAt
+        case .lastUsed, .manual, .timeSpent, .mostTabs: return recency
+        }
+    }
+
+    /// The row's place on the Y axis under `order`: higher is nearer the top.
+    public func sortKey(_ order: RowOrder) -> Double {
+        let pool = hasOpenTabs ? openTabs : tabs
+        switch order {
+        case .lastUsed: return recency.timeIntervalSince1970
+        case .created: return startedAt.timeIntervalSince1970
+        case .manual: return manualRank ?? startedAt.timeIntervalSince1970
+        case .timeSpent: return pool.reduce(0) { $0 + ($1.timeSpent ?? 0) }
+        case .mostTabs: return Double(pool.count)
+        }
+    }
+}
+
+/// What the map's Y axis means: which rows go on top.
+public enum RowOrder: String, Codable, CaseIterable, Identifiable {
+    /// Most recently used row on top (the original behaviour).
+    case lastUsed
+    /// Most recently started row on top; using a row does not move it.
+    case created
+    /// Rows stay where the person dragged them; new rows start on top.
+    case manual
+    /// Rows the person spent the most time on (open tabs, visible, window key) on top.
+    case timeSpent
+    /// Rows with the most open tabs on top.
+    case mostTabs
+
+    public var id: String { rawValue }
+
+    public var label: String {
+        switch self {
+        case .lastUsed: return "Last used"
+        case .created: return "Created"
+        case .manual: return "Manual"
+        case .timeSpent: return "Most time spent"
+        case .mostTabs: return "Most tabs"
+        }
+    }
+
+    /// True for orders that run along time, so the map can split rows into time bands.
+    public var isTimeBased: Bool { self == .lastUsed || self == .created }
 }
 
 public struct MapSettings: Codable, Equatable {
@@ -128,10 +193,14 @@ public struct MapSettings: Codable, Equatable {
     public var closeAfter: TimeInterval = 24 * 60 * 60
     /// A closed tab is forgotten for good after this long.
     public var purgeAfter: TimeInterval = 30 * 24 * 60 * 60
+    /// A closed row left unused this long leaves the map for the closed-rows history. 0 means never.
+    public var historyAfter: TimeInterval = 3 * 24 * 60 * 60
     /// Upper bound on pages kept in memory at once, whatever their age.
     public var maxLoadedTabs: Int = 12
     /// Search URL with %s standing in for the query.
     public var searchTemplate: String = "https://www.google.com/search?q=%s"
+    /// What the Y axis sorts rows by.
+    public var rowOrder: RowOrder = .lastUsed
 
     public init() {}
 
@@ -141,16 +210,19 @@ public struct MapSettings: Codable, Equatable {
         sleepAfter = try c.decodeIfPresent(TimeInterval.self, forKey: .sleepAfter) ?? d.sleepAfter
         closeAfter = try c.decodeIfPresent(TimeInterval.self, forKey: .closeAfter) ?? d.closeAfter
         purgeAfter = try c.decodeIfPresent(TimeInterval.self, forKey: .purgeAfter) ?? d.purgeAfter
+        historyAfter = try c.decodeIfPresent(TimeInterval.self, forKey: .historyAfter) ?? d.historyAfter
         maxLoadedTabs = try c.decodeIfPresent(Int.self, forKey: .maxLoadedTabs) ?? d.maxLoadedTabs
         searchTemplate = try c.decodeIfPresent(String.self, forKey: .searchTemplate) ?? d.searchTemplate
+        rowOrder = (try? c.decodeIfPresent(RowOrder.self, forKey: .rowOrder)) ?? d.rowOrder
     }
 }
 
 /// The rows as they should be drawn, top to bottom.
 public struct MapLayout: Equatable {
-    /// Rows with at least one open tab, most recently used first.
+    /// Rows with at least one open tab, newest first by the map's row order (last used by default).
     public var open: [Trail]
-    /// Rows whose tabs are all closed, below the horizon, most recently used first.
+    /// Rows whose tabs are all closed, below the horizon, newest first by the same order.
+    /// Rows in the closed-rows history (single-tab rows among them) are not here.
     public var archived: [Trail]
 
     public var isEmpty: Bool { open.isEmpty && archived.isEmpty }
