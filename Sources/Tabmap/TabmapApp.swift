@@ -77,6 +77,8 @@ struct TabmapApp: App {
                     .keyboardShortcut("e", modifiers: [.command])
                 Button("Downloads") { DownloadStore.shared.togglePanel() }
                     .keyboardShortcut("l", modifiers: [.command, .option])
+                Button("Save Video or Audio…") { MediaSaver.shared.togglePanel() }
+                    .keyboardShortcut("s", modifiers: [.command, .option])
                 Button(store.sidebarShown ? "Unpin Map Sidebar" : "Pin Map Sidebar Open") {
                     store.sidebarShown.toggle()
                 }

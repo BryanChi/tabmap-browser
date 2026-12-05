@@ -28,6 +28,11 @@ final class DownloadStore: NSObject, ObservableObject, WKDownloadDelegate {
     }
 
     private var live: [ObjectIdentifier: Live] = [:]
+    /// Page titles to name a file after when the server's own name says nothing ("video.mp4").
+    /// Set by Save Video or Audio.
+    private var nameHints: [DownloadID: String] = [:]
+    /// Downloads Tabmap runs itself rather than WebKit (streams saved piece by piece), with how to stop each.
+    private var ownJobs: [DownloadID: () -> Void] = [:]
     private var cancelledByUser: Set<DownloadID> = []
     private var progressTimer: Timer?
     private var saveTask: Task<Void, Never>?
@@ -86,20 +91,12 @@ final class DownloadStore: NSObject, ObservableObject, WKDownloadDelegate {
 
     /// Starts tracking a download, credited to `tab`. Also used by the page's right-click menu.
     /// `page` names the page for a file that comes from outside the map (a dock app).
-    func begin(_ download: WKDownload, tab: TabID?, page: (url: URL?, title: String)? = nil) {
-        let browser = BrowserStore.shared
-        let source = download.originalRequest?.url
-        let mapTab = browser.map.tab(tab)
-        let trail = tab.flatMap { browser.map.locate($0) }.map { browser.map.trails[$0.trail].id }
-        let name = Self.cleanName(source?.lastPathComponent ?? "")
-        let id = ledger.start(filename: name,
-                              sourceURL: source,
-                              pageURL: mapTab?.url ?? page?.url,
-                              pageTitle: mapTab?.displayTitle ?? page?.title ?? "",
-                              tabID: mapTab == nil ? nil : tab,
-                              trailID: trail,
-                              now: Date())
-        capturePage(for: id, tab: mapTab == nil ? nil : tab)
+    /// `nameAfter` is a page title to name the file after when the server's name says nothing.
+    func begin(_ download: WKDownload, tab: TabID?, page: (url: URL?, title: String)? = nil,
+               nameAfter: String? = nil) {
+        let id = startRecord(name: download.originalRequest?.url?.lastPathComponent ?? "",
+                             source: download.originalRequest?.url, tab: tab, page: page)
+        if let nameAfter { nameHints[id] = nameAfter }
         download.delegate = self
         live[ObjectIdentifier(download)] = Live(download: download, id: id)
         progress[id] = -1
@@ -107,12 +104,75 @@ final class DownloadStore: NSObject, ObservableObject, WKDownloadDelegate {
         saveSoon()
     }
 
+    private func startRecord(name: String, source: URL?, tab: TabID?, page: (url: URL?, title: String)?) -> DownloadID {
+        let browser = BrowserStore.shared
+        let mapTab = browser.map.tab(tab)
+        let trail = tab.flatMap { browser.map.locate($0) }.map { browser.map.trails[$0.trail].id }
+        let id = ledger.start(filename: Self.cleanName(name),
+                              sourceURL: source,
+                              pageURL: mapTab?.url ?? page?.url,
+                              pageTitle: mapTab?.displayTitle ?? page?.title ?? "",
+                              tabID: mapTab == nil ? nil : tab,
+                              trailID: trail,
+                              now: Date())
+        capturePage(for: id, tab: mapTab == nil ? nil : tab)
+        return id
+    }
+
+    // MARK: Downloads Tabmap runs itself
+
+    /// Starts a download that Tabmap fetches itself (an HLS stream saved piece by piece). Returns its id
+    /// and the file to write; an empty file holds the name until the job finishes. `stop` cancels the job,
+    /// which then calls `failOwn(_:cancelled:)`.
+    func beginOwn(filename: String, source: URL?, tab: TabID?, page: (url: URL?, title: String)?,
+                  stop: @escaping () -> Void) -> (id: DownloadID, file: URL) {
+        let id = startRecord(name: filename, source: source, tab: tab, page: page)
+        let destination = Self.freeDestination(for: Self.cleanName(filename))
+        FileManager.default.createFile(atPath: destination.path, contents: nil)
+        ledger.setDestination(id, path: destination.path, filename: destination.lastPathComponent)
+        ownJobs[id] = stop
+        progress[id] = -1
+        saveSoon()
+        return (id, destination)
+    }
+
+    func setOwnProgress(_ id: DownloadID, _ fraction: Double) {
+        guard ownJobs[id] != nil else { return }
+        progress[id] = min(1, max(0, fraction))
+    }
+
+    func finishOwn(_ id: DownloadID) {
+        guard ownJobs.removeValue(forKey: id) != nil else { return }
+        progress[id] = nil
+        var size: Int64?
+        if let record = ledger.record(id), let path = record.filePath {
+            let attributes = try? FileManager.default.attributesOfItem(atPath: path)
+            size = (attributes?[.size] as? NSNumber)?.int64Value
+            let from = [record.sourceURL?.absoluteString, record.pageURL?.absoluteString].compactMap { $0 }
+            Self.writeWhereFroms(from, to: URL(fileURLWithPath: path))
+        }
+        ledger.finish(id, byteCount: size, now: Date())
+        flash(id)
+        saveSoon()
+    }
+
+    func failOwn(_ id: DownloadID, cancelled: Bool) {
+        guard ownJobs.removeValue(forKey: id) != nil else { return }
+        // Take away the half-written file (or the empty one that held the name).
+        if let path = ledger.record(id)?.filePath { try? FileManager.default.removeItem(atPath: path) }
+        settle(id, cancelled: cancelled)
+    }
+
     // MARK: WKDownloadDelegate
 
     func download(_ download: WKDownload, decideDestinationUsing response: URLResponse,
                   suggestedFilename: String) async -> URL? {
         guard let entry = live[ObjectIdentifier(download)] else { return nil }
-        let destination = Self.freeDestination(for: Self.cleanName(suggestedFilename))
+        var name = suggestedFilename
+        if let title = nameHints.removeValue(forKey: entry.id) {
+            name = MediaFinder.filename(server: suggestedFilename, pageTitle: title)
+        }
+        let destination = Self.freeDestination(for: Self.cleanName(name))
         ledger.setDestination(entry.id, path: destination.path, filename: destination.lastPathComponent)
         // By now the tab shows its own page again rather than the address of the file.
         if let tab = ledger.record(entry.id)?.tabID, let mapTab = BrowserStore.shared.map.tab(tab),
@@ -125,6 +185,7 @@ final class DownloadStore: NSObject, ObservableObject, WKDownloadDelegate {
 
     func downloadDidFinish(_ download: WKDownload) {
         guard let entry = live.removeValue(forKey: ObjectIdentifier(download)) else { return }
+        nameHints[entry.id] = nil
         progress[entry.id] = nil
         var size: Int64?
         if let record = ledger.record(entry.id), let path = record.filePath {
@@ -268,6 +329,10 @@ final class DownloadStore: NSObject, ObservableObject, WKDownloadDelegate {
     }
 
     func cancel(_ record: DownloadRecord) {
+        if let stop = ownJobs[record.id] {
+            stop()
+            return
+        }
         guard let entry = live.values.first(where: { $0.id == record.id }) else {
             settle(record.id, cancelled: true)
             return
@@ -293,6 +358,12 @@ final class DownloadStore: NSObject, ObservableObject, WKDownloadDelegate {
         }
         let tab = record.tabID
         ledger.remove(record.id)
+        // A stream is saved piece by piece again, not fetched as a playlist file.
+        if MediaFinder.delivery(for: source.absoluteString) == .hls {
+            MediaSaver.shared.saveStream(source, referrer: record.pageURL, title: record.pageTitle,
+                                         from: webView, tab: tab, page: (record.pageURL, record.pageTitle))
+            return
+        }
         webView.startDownload(using: URLRequest(url: source)) { download in
             Task { @MainActor in DownloadStore.shared.begin(download, tab: tab) }
         }

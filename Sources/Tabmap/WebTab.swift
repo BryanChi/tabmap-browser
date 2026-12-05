@@ -41,6 +41,7 @@ final class WebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelega
         ContentBlocker.shared.install(in: config)
         PasswordAutofill.shared.install(in: config)
         SearchSwitchComposer.install(in: config)
+        MediaSaver.shared.install(in: config)
         return config
     }
 

@@ -175,6 +175,7 @@ private struct IslandBody: View {
                 .padding(.horizontal, 10)
                 .background(Capsule().fill(Color.white.opacity(0.1)))
 
+            MediaIslandButton()
             Button { store.sidebarShown.toggle() } label: {
                 Image(systemName: store.sidebarShown ? "sidebar.left" : "sidebar.leading")
             }

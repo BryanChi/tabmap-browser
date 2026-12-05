@@ -35,6 +35,7 @@ struct ContentView: View {
                     MapHUD()
                     AppDockPill()
                     FindIsland()
+                    MediaPanel()
                     PasswordIsland()
                 }
                 } // page column with tab bar
