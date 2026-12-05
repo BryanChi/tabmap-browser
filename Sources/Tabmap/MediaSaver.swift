@@ -22,6 +22,7 @@ import TabMapCore
 final class MediaSaver: NSObject, ObservableObject, WKScriptMessageHandler {
     static let shared = MediaSaver()
     static let handlerName = "tabmapMedia"
+    private static let marker = "/*tabmap-media*/"
     let world = WKContentWorld.world(name: "TabmapMedia")
 
     @Published var panelShown = false {
@@ -48,8 +49,11 @@ final class MediaSaver: NSObject, ObservableObject, WKScriptMessageHandler {
 
     func install(in configuration: WKWebViewConfiguration) {
         let controller = configuration.userContentController
-        controller.addUserScript(WKUserScript(source: Self.script, injectionTime: .atDocumentStart,
+        // Configurations can share one controller (profiles, popups); adding a handler twice throws.
+        guard !controller.userScripts.contains(where: { $0.source.hasPrefix(Self.marker) }) else { return }
+        controller.addUserScript(WKUserScript(source: Self.marker + Self.script, injectionTime: .atDocumentStart,
                                               forMainFrameOnly: false, in: world))
+        controller.removeScriptMessageHandler(forName: Self.handlerName, contentWorld: world)
         controller.add(self, contentWorld: world, name: Self.handlerName)
     }
 
