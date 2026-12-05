@@ -53,7 +53,6 @@ final class MediaSaver: NSObject, ObservableObject, WKScriptMessageHandler {
         guard !controller.userScripts.contains(where: { $0.source.hasPrefix(Self.marker) }) else { return }
         controller.addUserScript(WKUserScript(source: Self.marker + Self.script, injectionTime: .atDocumentStart,
                                               forMainFrameOnly: false, in: world))
-        controller.removeScriptMessageHandler(forName: Self.handlerName, contentWorld: world)
         controller.add(self, contentWorld: world, name: Self.handlerName)
     }
 
