@@ -21,9 +21,9 @@ import TabMapCore
 @MainActor
 final class MediaSaver: NSObject, ObservableObject, WKScriptMessageHandler {
     static let shared = MediaSaver()
-    static let handlerName = "tabmapMedia"
+    static let handlerName = "tabmapMediaSaver"
     private static let marker = "/*tabmap-media*/"
-    let world = WKContentWorld.world(name: "TabmapMedia")
+    let world = WKContentWorld.world(name: "TabmapMediaSaver")
 
     @Published var panelShown = false {
         didSet { if panelShown && !oldValue { refresh() } else if !panelShown { lastError = nil } }
@@ -244,7 +244,7 @@ final class MediaSaver: NSObject, ObservableObject, WKScriptMessageHandler {
     (function () {
       if (window.__tabmapMediaInstalled) return;
       window.__tabmapMediaInstalled = true;
-      var handler = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.tabmapMedia;
+      var handler = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.tabmapMediaSaver;
       if (!handler) return;
       var MEDIA = /\.(mp4|m4v|mov|webm|ogv|mkv|mp3|m4a|aac|wav|flac|ogg|oga|opus|weba|m3u8|m3u|mpd)(?:[?#]|$)/i;
       var PIECE = /\.(ts|m4s|m4f|cmfv|cmfa)(?:[?#]|$)|[\/_-](seg|segment|chunk|frag|fragment)[-_]?\d|[?&](range|bytestart|byterange)=/i;
